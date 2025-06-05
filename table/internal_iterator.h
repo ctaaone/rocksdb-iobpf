@@ -25,6 +25,23 @@ class InternalIteratorBase : public Cleanable {
  public:
   InternalIteratorBase() {}
 
+  virtual int GetFD() {
+    return 0;
+  }
+
+  virtual int GetTrailerSize() {
+    return 0;
+  }
+
+  virtual std::vector<void*> GetIters() {
+    std::vector<void*> ret(0);
+    return ret;
+  }
+
+  virtual InternalIteratorBase<IndexValue>* GetIndexIter() {
+    return (InternalIteratorBase<IndexValue>*)nullptr;
+  }
+  
   // No copying allowed
   InternalIteratorBase(const InternalIteratorBase&) = delete;
   InternalIteratorBase& operator=(const InternalIteratorBase&) = delete;

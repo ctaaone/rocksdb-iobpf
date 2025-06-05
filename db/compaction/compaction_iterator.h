@@ -72,6 +72,10 @@ class SequenceIterWrapper : public InternalIterator {
     return inner_iter_->IsDeleteRangeSentinelKey();
   }
 
+  InternalIterator* GetIter() {
+    return inner_iter_;
+  }
+
  private:
   InternalKeyComparator icmp_;
   InternalIterator* inner_iter_;  // not owned
@@ -240,6 +244,20 @@ class CompactionIterator {
   // REQUIRED: SeekToFirst() has been called.
   void Next();
 
+
+  // External compaction data setter
+  void SetKeysAndValue(std::string& key, std::string& value, int userkey_size) {
+    uint64_t seqtype = *((uint64_t*)(key.c_str()+userkey_size));
+    // Zeroing optimization
+    uint64_t seq = 0; //(seqtype >> 8);
+    uint32_t type = (seqtype & 0xff);
+
+    key_ = Slice(key);
+    ikey_ = ParsedInternalKey(key.substr(0, 16), (SequenceNumber)seq, (ValueType)type);
+    current_user_key_ = Slice(key.substr(0, 16));
+    value_ = Slice(value);
+  }
+
   // Getters
   const Slice& key() const { return key_; }
   const Slice& value() const { return value_; }
@@ -258,6 +276,10 @@ class CompactionIterator {
   Status InputStatus() const { return input_.status(); }
 
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
+
+  rocksdb::SequenceIterWrapper* GetInput() {
+    return &input_;
+  }
 
  private:
   // Processes the input stream to find the next output

@@ -226,6 +226,18 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
     return block_prefetcher_.prefetch_buffer();
   }
 
+    InternalIteratorBase<IndexValue>* GetIndexIter() override {
+    return index_iter_.get();
+  }
+
+  int GetFD() override {
+    return table_->get_rep()->file.get()->file()->GetFD();
+  }
+
+  int GetTrailerSize() override {
+    return table_->get_rep()->footer.GetBlockTrailerSize();
+  }
+
   std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter_;
 
  private:

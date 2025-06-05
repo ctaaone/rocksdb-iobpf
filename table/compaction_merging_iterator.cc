@@ -158,6 +158,16 @@ class CompactionMergingIterator : public InternalIterator {
     return false;
   }
 
+  // using void
+  // because of header dependency issue
+  std::vector<void*> GetIters() override {
+    std::vector<void*> ret(0);
+    for (auto& child : children_) {
+      ret.push_back(&child.iter);
+    }
+    return ret;
+  }
+
  private:
   struct HeapItem {
     HeapItem() = default;

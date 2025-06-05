@@ -9,6 +9,10 @@
 
 #include "db/compaction/compaction_job.h"
 
+#include <iostream>
+#include <unistd.h>
+#include <cstring>
+
 #include <algorithm>
 #include <cinttypes>
 #include <memory>
@@ -1223,7 +1227,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   // the AddTombstones calls will be propagated down to the v1 aggregator.
   std::unique_ptr<InternalIterator> raw_input(versions_->MakeInputIterator(
       read_options, sub_compact->compaction, sub_compact->RangeDelAgg(),
-      file_options_for_read_, start, end));
+      file_options_for_read_, start, end, true));
   InternalIterator* input = raw_input.get();
 
   IterKey start_ikey;
@@ -1385,11 +1389,146 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
             sub_compact->end.has_value() ? &end_user_key : nullptr);
       };
 
+
   Status status;
   TEST_SYNC_POINT_CALLBACK(
       "CompactionJob::ProcessKeyValueCompaction()::Processing",
       static_cast<void*>(const_cast<Compaction*>(sub_compact->compaction)));
   uint64_t last_cpu_micros = prev_cpu_micros;
+
+
+  std::cout << "Input Levels " << sub_compact->compaction->num_input_levels() << "\n";
+  int num_iters = 0, validbit = 0;
+  auto itersv = c_iter->GetInput()->GetIter()->GetIters();
+  std::vector<IteratorWrapper*> iters;
+  std::vector<InternalIteratorBase<IndexValue>*> iiters;
+  std::vector<int> fds;
+  std::vector<std::string> keys, contents;
+  std::vector<uint64_t> offsets;
+
+  // Init and SeekToFirst
+  for(auto& cur : itersv) {
+    IteratorWrapper* here = static_cast<IteratorWrapper*>(cur);
+    iters.push_back(here);
+    iiters.push_back(here->GetIter()->GetIndexIter());
+    fds.push_back(here->GetIter()->GetFD());
+    
+    auto offset = iiters.back()->value().handle.offset();
+    auto size = iiters.back()->value().handle.size();
+
+    char buf[5000];
+    // TODO
+    // Need to impl pread while loop
+    if((uint64_t)pread(fds.back(), buf, size, offset) < size) assert(false);
+    contents.push_back(std::string(buf, size));
+    keys.push_back(std::string(buf+4, 24));
+    offsets.push_back(0);
+
+    validbit |= 1<<(num_iters++);
+  }
+
+  std::string prev_key;
+  // Process Compaction Reed.
+  // We do not record compaction job stats.
+  while(validbit) {
+
+    // To avoid compile error for now
+    if (c_iter_stats.num_input_records % kRecordStatsEvery ==
+        kRecordStatsEvery - 1) {
+      RecordDroppedKeys(c_iter_stats, &sub_compact->compaction_job_stats);
+      c_iter->ResetRecordCounts();
+      RecordCompactionIOStats();
+    }
+
+    // Get next iter using Linear Search
+    // Because the number of iters and the length of keys
+    // are small enough to run efficienty
+    int next_iter = -1;
+    for(int i=0;i<num_iters;++i)
+      if(iiters[i]->Valid()) {
+        if(next_iter == -1) {
+          next_iter = i;
+          continue;
+        }
+
+        // Compare Internal Key
+        int mres = memcmp(keys[i].c_str(), keys[next_iter].c_str(), 16);
+        if(mres < 0) {
+          next_iter = i;
+        } else if(mres == 0) {
+          next_iter = i ? next_iter :
+          (uint64_t)(keys[i].c_str()+16) > (uint64_t)(keys[next_iter].c_str()+16);
+        }
+      }
+
+    
+    std::string& ncontent = contents[next_iter];
+    uint64_t& offset = offsets[next_iter];
+    auto size = iiters[next_iter]->value().handle.size();
+    
+    uint64_t restart_size = *(uint32_t*)(ncontent.c_str()+size-sizeof(uint32_t));
+    uint64_t restart_offset = size - (restart_size + 1) * sizeof(uint32_t);
+    
+    // std::cout << "## Restart size " << restart_size << "\n";
+
+    // Depend on size of key and value
+    std::string& keystr = keys[next_iter];
+    offset += 4 + 24;
+    std::string valstr;
+
+    // Determine whether to add the key to the compaction output file.
+    // Since no snapshot is used,
+    // same key except the one with the latest sequence number will be discarded.
+    if(prev_key.empty() || prev_key != keystr) {
+      // std::cout << "Key : " << keystr << "\n";// << "Value : " << valstr << "\n";
+      valstr = std::string(ncontent.c_str()+offset, 1024);
+      prev_key = keystr;
+
+
+      // Manually update c_iter
+      // c_iter.key()
+      // c_iter.user_key()
+      // c_iter.ikey()
+      // c_iter.value()
+      c_iter->SetKeysAndValue(keystr, valstr, 16);
+
+      // Call AddToOutput with appropriate compaction states.
+      // Version 10.1.3 uses use_proximal_output variable,
+      // which needs to understand. But set false for now.
+      status = sub_compact->AddToOutput(*c_iter, false, open_file_func, close_file_func);
+
+      if (!status.ok()) {
+        break;
+      }
+
+    }
+    offset += 1024;
+    
+    if (offset < restart_offset) {
+      keys[next_iter] = std::string(ncontent.c_str()+offset+4, 24);
+    } else {
+      // Get new Data Block
+      auto& iiter_here = iiters[next_iter];
+      iiter_here->Next();
+      if(iiter_here->Valid()) {
+        auto poffset = iiter_here->value().handle.offset();
+        auto psize = iiter_here->value().handle.size();
+        auto fd = fds[next_iter];
+        char buf[5000];
+        // TODO
+        // Need to impl pread while loop
+        if((uint64_t)pread(fd, buf, psize, poffset) < psize) assert(false);
+        ncontent = std::string(buf, psize);
+        keys[next_iter] = std::string(ncontent.c_str()+4, 24);
+      } else {
+        validbit &= ~(1<<next_iter); 
+      }
+      offset = 0;
+    }
+  }
+
+  
+  /*
   while (status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
     // Invariant: c_iter.status() is guaranteed to be OK if c_iter->Valid()
     // returns true.
@@ -1465,6 +1604,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     }
 #endif  // NDEBUG
   }
+*/
 
   // This number may not be accurate when CompactionIterator was created
   // with `must_count_input_entries=false`.

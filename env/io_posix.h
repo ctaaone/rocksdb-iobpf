@@ -319,6 +319,9 @@ class PosixRandomAccessFile : public FSRandomAccessFile {
 #endif
 
  public:
+ int GetFD() override {
+  return fd_;
+ }
   PosixRandomAccessFile(const std::string& fname, int fd,
                         size_t logical_block_size, const EnvOptions& options
 #if defined(ROCKSDB_IOURING_PRESENT)

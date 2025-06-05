@@ -878,6 +878,10 @@ class FSRandomAccessFile {
   FSRandomAccessFile() {}
 
   virtual ~FSRandomAccessFile() {}
+  
+  virtual int GetFD() {
+    return 0;
+  }
 
   // Read up to "n" bytes from the file starting at "offset".
   // "scratch[0..n-1]" may be written by this routine.  Sets "*result"

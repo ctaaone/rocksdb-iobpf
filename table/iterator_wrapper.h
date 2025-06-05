@@ -71,6 +71,10 @@ class IteratorWrapperBase {
     }
   }
 
+  InternalIteratorBase<Slice>* GetIter() {
+    return iter_;
+  }
+
   // Iterator interface methods
   bool Valid() const {
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED

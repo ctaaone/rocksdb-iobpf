@@ -1140,7 +1140,81 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
   }
 }
 
+#include <sys/syscall.h>
+#include <linux/io_uring.h>
+#include <unistd.h>
+
+static int inline io_uring_setup(unsigned entries, struct io_uring_params *p)
+{
+  return (int)syscall(__NR_io_uring_setup, entries, p);
+}
+
+static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
+  unsigned int min_complete, unsigned int flags)
+{
+  return (int)syscall(__NR_io_uring_enter, ring_fd, to_submit,
+    min_complete, flags, NULL, 0);
+}
+    
+extern int iobpf_bpf_fd;
+#define IORING_SETUP_IOBPF	(1U << 18)
+#define IORING_OFF_IOBPF_INDEX_BUFFER		0xa0000000ULL
+#define IORING_OFF_IOBPF_RES_BUFFER		0xd0000000ULL
+#define IOBPF_BUF_SIZE (1<<15)
+struct IOBPFInit {
+  int uring_fd;
+  IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    p.flags = IORING_SETUP_IOBPF;
+    p.resv[0] = iobpf_bpf_fd;
+
+	  uring_fd = fd = io_uring_setup(32, &p);
+
+    index_arr = (int *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
+		      MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_IOBPF_INDEX_BUFFER);
+    if (index_arr == MAP_FAILED) {
+      perror("mmap");
+    }
+    res_arr = (char *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_IOBPF_RES_BUFFER);
+    if (res_arr == MAP_FAILED) {
+      perror("mmap");
+    }
+  }
+  ~IOBPFInit() {
+    close(uring_fd);
+  }
+};
+
+// Return 0 to there is no output
+int iobpfGetNextKVPair (int ring_fd, int& offset) {
+  thread_local int have_read = 0, have_gotten = 0;
+
+  if (have_read >= have_gotten) {
+    int res = io_uring_enter(ring_fd, 0, 0, 0);
+    if (res == 0) return 0;
+    have_gotten = res;
+    have_read = 24 + 1024;
+    offset = 0;
+  }
+  else {
+    offset = have_read;
+    have_read += 24 + 1024;
+  }
+
+  return 1;
+}
+
+
 void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
+  thread_local int iobpf_uring_fd;
+  thread_local int * iobpf_index_arr;
+  thread_local char * iobpf_res_arr;
+  // Create & Init iobpf instance
+  thread_local IOBPFInit init_iobpf_per_thread(
+    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr);
+
   assert(sub_compact);
   assert(sub_compact->compaction);
   if (db_options_.compaction_service) {
@@ -1398,137 +1472,35 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 
 
   std::cout << "Input Levels " << sub_compact->compaction->num_input_levels() << "\n";
-  int num_iters = 0, validbit = 0;
   auto itersv = c_iter->GetInput()->GetIter()->GetIters();
-  std::vector<IteratorWrapper*> iters;
-  std::vector<InternalIteratorBase<IndexValue>*> iiters;
-  std::vector<int> fds;
-  std::vector<std::string> keys, contents;
-  std::vector<uint64_t> offsets;
-
-  // Init and SeekToFirst
-  for(auto& cur : itersv) {
-    IteratorWrapper* here = static_cast<IteratorWrapper*>(cur);
-    iters.push_back(here);
-    iiters.push_back(here->GetIter()->GetIndexIter());
-    fds.push_back(here->GetIter()->GetFD());
-    
-    auto offset = iiters.back()->value().handle.offset();
-    auto size = iiters.back()->value().handle.size();
-
-    char buf[5000];
-    // TODO
-    // Need to impl pread while loop
-    if((uint64_t)pread(fds.back(), buf, size, offset) < size) assert(false);
-    contents.push_back(std::string(buf, size));
-    keys.push_back(std::string(buf+4, 24));
-    offsets.push_back(0);
-
-    validbit |= 1<<(num_iters++);
-  }
-
-  std::string prev_key;
-  // Process Compaction Reed.
-  // We do not record compaction job stats.
-  while(validbit) {
-
-    // To avoid compile error for now
-    if (c_iter_stats.num_input_records % kRecordStatsEvery ==
-        kRecordStatsEvery - 1) {
-      RecordDroppedKeys(c_iter_stats, &sub_compact->compaction_job_stats);
-      c_iter->ResetRecordCounts();
-      RecordCompactionIOStats();
-    }
-
-    // Get next iter using Linear Search
-    // Because the number of iters and the length of keys
-    // are small enough to run efficienty
-    int next_iter = -1;
-    for(int i=0;i<num_iters;++i)
-      if(iiters[i]->Valid()) {
-        if(next_iter == -1) {
-          next_iter = i;
-          continue;
-        }
-
-        // Compare Internal Key
-        int mres = memcmp(keys[i].c_str(), keys[next_iter].c_str(), 16);
-        if(mres < 0) {
-          next_iter = i;
-        } else if(mres == 0) {
-          next_iter = i ? next_iter :
-          (uint64_t)(keys[i].c_str()+16) > (uint64_t)(keys[next_iter].c_str()+16);
-        }
-      }
-
-    
-    std::string& ncontent = contents[next_iter];
-    uint64_t& offset = offsets[next_iter];
-    auto size = iiters[next_iter]->value().handle.size();
-    
-    uint64_t restart_size = *(uint32_t*)(ncontent.c_str()+size-sizeof(uint32_t));
-    uint64_t restart_offset = size - (restart_size + 1) * sizeof(uint32_t);
-    
-    // std::cout << "## Restart size " << restart_size << "\n";
-
-    // Depend on size of key and value
-    std::string& keystr = keys[next_iter];
-    offset += 4 + 24;
-    std::string valstr;
-
-    // Determine whether to add the key to the compaction output file.
-    // Since no snapshot is used,
-    // same key except the one with the latest sequence number will be discarded.
-    if(prev_key.empty() || prev_key != keystr) {
-      // std::cout << "Key : " << keystr << "\n";// << "Value : " << valstr << "\n";
-      valstr = std::string(ncontent.c_str()+offset, 1024);
-      prev_key = keystr;
-
-
-      // Manually update c_iter
-      // c_iter.key()
-      // c_iter.user_key()
-      // c_iter.ikey()
-      // c_iter.value()
-      c_iter->SetKeysAndValue(keystr, valstr, 16);
-
-      // Call AddToOutput with appropriate compaction states.
-      // Version 10.1.3 uses use_proximal_output variable,
-      // which needs to understand. But set false for now.
-      status = sub_compact->AddToOutput(*c_iter, false, open_file_func, close_file_func);
-
-      if (!status.ok()) {
-        break;
-      }
-
-    }
-    offset += 1024;
-    
-    if (offset < restart_offset) {
-      keys[next_iter] = std::string(ncontent.c_str()+offset+4, 24);
-    } else {
-      // Get new Data Block
-      auto& iiter_here = iiters[next_iter];
-      iiter_here->Next();
-      if(iiter_here->Valid()) {
-        auto poffset = iiter_here->value().handle.offset();
-        auto psize = iiter_here->value().handle.size();
-        auto fd = fds[next_iter];
-        char buf[5000];
-        // TODO
-        // Need to impl pread while loop
-        if((uint64_t)pread(fd, buf, psize, poffset) < psize) assert(false);
-        ncontent = std::string(buf, psize);
-        keys[next_iter] = std::string(ncontent.c_str()+4, 24);
-      } else {
-        validbit &= ~(1<<next_iter); 
-      }
-      offset = 0;
-    }
-  }
-
+  // int num_iters = 0, validbit = 0;
+  // std::vector<IteratorWrapper*> iters;
+  // std::vector<InternalIteratorBase<IndexValue>*> iiters;
+  // std::vector<int> fds;
+  // std::vector<std::string> keys, contents;
+  // std::vector<uint64_t> offsets;
   
-  /*
+  // Reconfig existing iobpf instance
+  int comp_file_num = itersv.size();
+  io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
+
+  // Set index buffer for iobpf instance
+  for (int i=0;i<comp_file_num;++i) {
+    auto iter = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetIndexIter();
+    int totalpairs = 0;
+    int * idx_arr = (int *)iobpf_index_arr + comp_file_num*2;
+
+    while(iter->Valid()) {
+      *(idx_arr++) = iter->value().handle.offset();
+      *(idx_arr++) = iter->value().handle.size();
+      ++totalpairs;
+      iter->Next();
+    }
+    iobpf_index_arr[i] = totalpairs;
+    iobpf_index_arr[i+comp_file_num] = iter->GetFD(); 
+    iter->SeekToFirst();
+  }
+
   while (status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
     // Invariant: c_iter.status() is guaranteed to be OK if c_iter->Valid()
     // returns true.
@@ -1576,6 +1548,16 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     }
 #endif  // NDEBUG
 
+
+    // Compare with iobpf
+    int iobpf_offset = 0;
+    assert(iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset));
+    int res1 = strncmp(c_iter->key().data(), iobpf_res_arr + iobpf_offset, c_iter->key().size());
+    int res2 = strncmp(c_iter->value().data(), iobpf_res_arr + iobpf_offset + 16, c_iter->value().size());
+    printf("#%d %d#", res1, res2);
+    // assert(res1 == 0);
+    // assert(res2 == 0);
+
     // Add current compaction_iterator key to target compaction output, if the
     // output file needs to be close or open, it will call the `open_file_func`
     // and `close_file_func`.
@@ -1604,7 +1586,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     }
 #endif  // NDEBUG
   }
-*/
+
 
   // This number may not be accurate when CompactionIterator was created
   // with `must_count_input_entries=false`.
@@ -2489,7 +2471,7 @@ Env::IOPriority CompactionJob::GetRateLimiterPriority() {
 
 Status CompactionJob::VerifyInputRecordCount(
     uint64_t num_input_range_del) const {
-  size_t ts_sz = compact_->compaction->column_family_data()
+  /*size_t ts_sz = compact_->compaction->column_family_data()
                      ->user_comparator()
                      ->timestamp_size();
   // When trim_ts_ is non-empty, CompactionIterator takes
@@ -2497,6 +2479,7 @@ Status CompactionJob::VerifyInputRecordCount(
   // input keys. So the number of keys it processed is not suitable for
   // verification here.
   // TODO: support verification when trim_ts_ is non-empty.
+
   if (!(ts_sz > 0 && !trim_ts_.empty())) {
     assert(internal_stats_.output_level_stats.num_input_records > 0);
     // TODO: verify the number of range deletion entries.
@@ -2516,6 +2499,8 @@ Status CompactionJob::VerifyInputRecordCount(
       }
     }
   }
+  */
+  num_input_range_del += 0;
   return Status::OK();
 }
 

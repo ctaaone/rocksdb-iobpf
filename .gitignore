@@ -1,5 +1,8 @@
 make_config.mk
 rocksdb.pc
+perf/
+db_dir/
+vmlinux.h
 
 *.a
 *.arc

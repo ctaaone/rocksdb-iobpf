@@ -1160,7 +1160,7 @@ extern int iobpf_bpf_fd;
 #define IORING_SETUP_IOBPF	(1U << 18)
 #define IORING_OFF_IOBPF_INDEX_BUFFER		0xa0000000ULL
 #define IORING_OFF_IOBPF_RES_BUFFER		0xd0000000ULL
-#define IOBPF_BUF_SIZE (1<<15)
+#define IOBPF_BUF_SIZE (1<<22)
 struct IOBPFInit {
   int uring_fd;
   IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
@@ -1170,7 +1170,7 @@ struct IOBPFInit {
     p.resv[0] = iobpf_bpf_fd;
 
 	  uring_fd = fd = io_uring_setup(32, &p);
-
+    if (fd < 0) perror("io_uring ");
     index_arr = (int *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
 		      MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_IOBPF_INDEX_BUFFER);
     if (index_arr == MAP_FAILED) {
@@ -1188,11 +1188,11 @@ struct IOBPFInit {
 };
 
 // Return 0 to there is no output
-int iobpfGetNextKVPair (int ring_fd, int& offset) {
-  thread_local int have_read = 0, have_gotten = 0;
-
+int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
+    // fprintf(stderr, "$%d %d$\n", have_read, have_gotten);
     int res = io_uring_enter(ring_fd, 0, 0, 0);
+    // fprintf(stderr, "$%d$\n", res);
     if (res == 0) return 0;
     have_gotten = res;
     have_read = 24 + 1024;
@@ -1210,11 +1210,11 @@ int iobpfGetNextKVPair (int ring_fd, int& offset) {
 void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   thread_local int iobpf_uring_fd;
   thread_local int * iobpf_index_arr;
-  thread_local char * iobpf_res_arr;
+  thread_local char * iobpf_res_arr;  
   // Create & Init iobpf instance
   thread_local IOBPFInit init_iobpf_per_thread(
     iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr);
-
+  
   assert(sub_compact);
   assert(sub_compact->compaction);
   if (db_options_.compaction_service) {
@@ -1471,36 +1471,95 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   uint64_t last_cpu_micros = prev_cpu_micros;
 
 
+  
   std::cout << "Input Levels " << sub_compact->compaction->num_input_levels() << "\n";
   auto itersv = c_iter->GetInput()->GetIter()->GetIters();
-  // int num_iters = 0, validbit = 0;
-  // std::vector<IteratorWrapper*> iters;
-  // std::vector<InternalIteratorBase<IndexValue>*> iiters;
-  // std::vector<int> fds;
-  // std::vector<std::string> keys, contents;
-  // std::vector<uint64_t> offsets;
   
   // Reconfig existing iobpf instance
   int comp_file_num = itersv.size();
-  io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
 
-  // Set index buffer for iobpf instance
-  for (int i=0;i<comp_file_num;++i) {
-    auto iter = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetIndexIter();
-    int totalpairs = 0;
+  bool use_iobpf = (comp_file_num <= 20);
+  
+  if (use_iobpf) {
+    io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
+    int for_dbg = 0;
+    // Set index buffer for iobpf instance
     int * idx_arr = (int *)iobpf_index_arr + comp_file_num*2;
-
-    while(iter->Valid()) {
-      *(idx_arr++) = iter->value().handle.offset();
-      *(idx_arr++) = iter->value().handle.size();
-      ++totalpairs;
-      iter->Next();
+    for (int i=0;i<comp_file_num;++i) {
+      auto iter = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetIndexIter();
+      int totalpairs = 0;
+    
+      while(iter->Valid()) {
+        *(idx_arr++) = iter->value().handle.offset();
+        *(idx_arr++) = iter->value().handle.size();
+        ++for_dbg;
+        if((char*)iobpf_index_arr+IOBPF_BUF_SIZE-100 <= (char*) idx_arr) {
+          fprintf(stderr,"#Error: index buffer overflow %p %p total pairs %d#\n",
+            (char*)iobpf_index_arr+IOBPF_BUF_SIZE, idx_arr, for_dbg);
+          
+          use_iobpf = false;
+          iter->SeekToFirst();
+          break;
+        }
+        ++totalpairs;
+        iter->Next();
+      }
+      if (!use_iobpf) goto IOBPFFALLBACK;
+      iobpf_index_arr[i] = totalpairs;
+      iobpf_index_arr[i+comp_file_num] = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetFD(); 
+      iter->SeekToFirst();
     }
-    iobpf_index_arr[i] = totalpairs;
-    iobpf_index_arr[i+comp_file_num] = iter->GetFD(); 
-    iter->SeekToFirst();
+    // fprintf(stderr,"#Total idxs %d#\n", for_dbg);
+    int iobpf_have_read = 0, iobpf_have_gotten = 0;
+    int total_kvs = 0;
+
+
+    int iobpf_offset = 0;
+    while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
+      std::string keystr(iobpf_res_arr + iobpf_offset, 24);
+      std::string valstr(iobpf_res_arr + iobpf_offset + 24, 1024);
+      ++total_kvs;
+      
+      /* Test
+      int res1 = strncmp(c_iter->key().data(), iobpf_res_arr + iobpf_offset, c_iter->key().size()-8);
+      res1 = -1;
+      for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
+        if (c_iter->key().data()[i] != keystr[i]) {
+          res1 = i;
+          break;
+        }
+      }
+      int res2 = strncmp(c_iter->value().data(), iobpf_res_arr + iobpf_offset + c_iter->key().size(), c_iter->value().size());
+      res2 = -1;
+      for (unsigned int i=0;i<c_iter->value().size();++i) {
+        if (c_iter->value().data()[i] != valstr[i]) {
+          res2 = i;
+          break;
+        }
+      }
+      if (res1 != -1 || res2 != -1)
+        fprintf(stderr, "Err %d %d %d\n", res1, res2, total_kvs);
+      */
+
+      c_iter->SetKeysAndValue(keystr, valstr, 16);
+      
+      // Call AddToOutput with appropriate compaction states.
+      // Version 10.1.3 uses use_proximal_output variable,
+      // which needs to understand. But set false for now.
+      status = sub_compact->AddToOutput(*c_iter, false, open_file_func, close_file_func);
+      
+      // if(c_iter->Valid()) c_iter->Next();
+      // else 
+      //   fprintf(stderr, "More kvs %d\n", total_kvs);
+
+      if (!status.ok()) {
+        break;
+      }
+    }
   }
 
+  // Not using iobpf
+  IOBPFFALLBACK:
   while (status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
     // Invariant: c_iter.status() is guaranteed to be OK if c_iter->Valid()
     // returns true.
@@ -1549,14 +1608,39 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 #endif  // NDEBUG
 
 
+
+    // IOBPF test block
+    /*
     // Compare with iobpf
     int iobpf_offset = 0;
-    assert(iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset));
-    int res1 = strncmp(c_iter->key().data(), iobpf_res_arr + iobpf_offset, c_iter->key().size());
-    int res2 = strncmp(c_iter->value().data(), iobpf_res_arr + iobpf_offset + 16, c_iter->value().size());
-    printf("#%d %d#", res1, res2);
-    // assert(res1 == 0);
-    // assert(res2 == 0);
+    iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten);
+    int res1 = strncmp(c_iter->key().data(), iobpf_res_arr + iobpf_offset, c_iter->key().size()-8);
+    res1 = -1;
+    for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
+      if (c_iter->key().data()[i] != (iobpf_res_arr+iobpf_offset)[i]) {
+        res1 = i;
+        break;
+      }
+    }
+    int res2 = strncmp(c_iter->value().data(), iobpf_res_arr + iobpf_offset + c_iter->key().size(), c_iter->value().size());
+    res2 = -1;
+    for (unsigned int i=0;i<c_iter->value().size();++i) {
+      if (c_iter->value().data()[i] != (iobpf_res_arr+iobpf_offset+c_iter->key().size())[i]) {
+        res2 = i;
+        break;
+      }
+    }
+    // fprintf(stderr, "Key ");
+    // for(int j=0;j<24;++j)
+    //   fprintf(stderr, "%02X", c_iter->key().data()[j]);
+    // fprintf(stderr, "\n");
+    // fprintf(stderr, "Zeroing? %lu\n", *((uint64_t*)c_iter->key().data()+2));
+    // fprintf(stderr, "#%d %d %ld %ld#\n", res1, res2, c_iter->key().size(), c_iter->value().size());
+    ++total_kvs;
+    if(res1 != -1 || res2 != -1) {
+      fprintf(stderr, "ERROR IOBPF %d %d %d %lu\n", res1, res2, total_kvs, *((uint64_t*)c_iter->key().data()+2));
+    }
+    */
 
     // Add current compaction_iterator key to target compaction output, if the
     // output file needs to be close or open, it will call the `open_file_func`
@@ -1587,6 +1671,14 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 #endif  // NDEBUG
   }
 
+
+  /* IOBPF test block
+  if (!status.ok() || cfd->IsDropped()) fprintf(stderr, "Something idk\n");
+  int iobpf_offset = 0;
+  while(iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten))
+    fprintf(stderr, "ERROR!!! there is something left read %d off %d got %d\n",
+      iobpf_have_read, iobpf_offset, iobpf_have_gotten);
+  */
 
   // This number may not be accurate when CompactionIterator was created
   // with `must_count_input_entries=false`.

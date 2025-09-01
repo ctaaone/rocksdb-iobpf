@@ -1140,6 +1140,49 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
   }
 }
 
+
+#include <bpf/libbpf.h>
+#define BPF_PROG_TYPE_IOBPF ((bpf_prog_type)33)
+
+// When init DB, load & verify bpf prog
+// Verifing the bpf prog is expensive job
+// Thus, at very first of the db flow we need
+// do the bpf things.
+// Also NewDB() is maybe not the point so
+// it is possibly needed to find
+// the db init point.
+// - Modified. Now no more init on opendb
+// Because this job is completed once only
+// when a compaction job thread created.
+
+int inline get_load_bpf_fd() {
+	// Load & get bpf prog fd
+	struct bpf_object *obj = NULL;
+  struct bpf_program *prog = NULL;
+
+  obj = bpf_object__open_file("iobpf/comp.bpf.o", NULL);
+  if (!obj) { perror("open BPF obj"); exit(1); }
+  
+  // fprintf(stderr, "After open file\n");
+
+  /* Find program by section/name, then get its fd */
+  prog = bpf_object__next_program(obj, NULL);
+  if (!prog) { fprintf(stderr, "no program\n"); exit(1); }
+  
+  /* XRP kernel defines custom program type; enforce if needed */
+  bpf_program__set_type(prog, BPF_PROG_TYPE_IOBPF);
+  bpf_program__set_autoload(prog, true);
+  
+  // fprintf(stderr, "After set prog\n");
+  
+  if (bpf_object__load(obj)) { perror("load BPF obj"); exit(1); }
+
+  // fprintf(stderr, "After load obj\n");
+
+  return bpf_program__fd(prog);
+}
+
+
 #include <sys/syscall.h>
 #include <linux/io_uring.h>
 #include <unistd.h>
@@ -1156,18 +1199,21 @@ static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
     min_complete, flags, NULL, 0);
 }
     
-extern int iobpf_bpf_fd;
 #define IORING_SETUP_IOBPF	(1U << 18)
 #define IORING_OFF_IOBPF_INDEX_BUFFER		0xa0000000ULL
 #define IORING_OFF_IOBPF_RES_BUFFER		0xd0000000ULL
 #define IOBPF_BUF_SIZE (1<<22)
 struct IOBPFInit {
-  int uring_fd;
+  int uring_fd, bpf_fd;
   IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
+    
+    bpf_fd = get_load_bpf_fd();
+    // fprintf(stderr, "# BPF FD %d\n", bpf_fd);
+
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
     p.flags = IORING_SETUP_IOBPF;
-    p.resv[0] = iobpf_bpf_fd;
+    p.resv[0] = bpf_fd;
 
 	  uring_fd = fd = io_uring_setup(32, &p);
     if (fd < 0) perror("io_uring ");
@@ -1472,7 +1518,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 
 
   
-  std::cout << "Input Levels " << sub_compact->compaction->num_input_levels() << "\n";
+  fprintf(stderr, "Compaction Start, Input Levels %lu\n", sub_compact->compaction->num_input_levels());
   auto itersv = c_iter->GetInput()->GetIter()->GetIters();
   
   // Reconfig existing iobpf instance
@@ -1514,6 +1560,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     int total_kvs = 0;
 
 
+    std::string prev_for_dbg;
     int iobpf_offset = 0;
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
       std::string keystr(iobpf_res_arr + iobpf_offset, 24);
@@ -1521,7 +1568,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       ++total_kvs;
       
       /* Test
-      int res1 = strncmp(c_iter->key().data(), iobpf_res_arr + iobpf_offset, c_iter->key().size()-8);
+      int res1 = memcmp(c_iter->key().data(), keystr.c_str(), c_iter->key().size()-8);
       res1 = -1;
       for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
         if (c_iter->key().data()[i] != keystr[i]) {
@@ -1529,7 +1576,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
           break;
         }
       }
-      int res2 = strncmp(c_iter->value().data(), iobpf_res_arr + iobpf_offset + c_iter->key().size(), c_iter->value().size());
+      int res2 = memcmp(c_iter->value().data(), valstr.c_str(), c_iter->value().size());
       res2 = -1;
       for (unsigned int i=0;i<c_iter->value().size();++i) {
         if (c_iter->value().data()[i] != valstr[i]) {
@@ -1537,9 +1584,24 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
           break;
         }
       }
-      if (res1 != -1 || res2 != -1)
-        fprintf(stderr, "Err %d %d %d\n", res1, res2, total_kvs);
-      */
+      
+      int dbg_cnt = 0;
+      if (dbg_cnt++ < 100 && (res1 != -1 || res2 != -1)) {
+        fprintf(stderr, "#Err %d %d %d#\n", res1, res2, total_kvs);
+        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
+        fprintf(stderr, "\n");
+        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
+        fprintf(stderr, "\n");
+      }
+      
+      if (!prev_for_dbg.empty() && memcmp(prev_for_dbg.c_str(), keystr.c_str(), 16) >= 0) {
+        fprintf(stderr, "# Out of order TOTAL %d\n", total_kvs);
+        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", prev_for_dbg[i]);
+        fprintf(stderr, "\n");
+        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
+        fprintf(stderr, "\n");
+      }
+      prev_for_dbg = keystr; */
 
       c_iter->SetKeysAndValue(keystr, valstr, 16);
       
@@ -1550,17 +1612,26 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       
       // if(c_iter->Valid()) c_iter->Next();
       // else 
-      //   fprintf(stderr, "More kvs %d\n", total_kvs);
+      //   fprintf(stderr, "#More kvs %d#\n", total_kvs);
 
       if (!status.ok()) {
         break;
       }
     }
+    // int dropped = 0;
+    // while (c_iter->Valid()) {
+    //   c_iter->Next(); ++dropped;
+    // }
+    // if (dropped) fprintf(stderr, "#KVS DROPED %d\n", dropped);
+  }
+  else {
+    fprintf(stderr,"#Too many files: %d, fallback#\n", comp_file_num);
+    goto IOBPFFALLBACK;
   }
 
   // Not using iobpf
   IOBPFFALLBACK:
-  while (status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
+  while (!use_iobpf && !status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
     // Invariant: c_iter.status() is guaranteed to be OK if c_iter->Valid()
     // returns true.
     assert(!end.has_value() ||

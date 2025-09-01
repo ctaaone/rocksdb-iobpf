@@ -303,49 +303,8 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   return Status::OK();
 }
 
-#include <bpf/libbpf.h>
-#define BPF_PROG_TYPE_IOBPF ((bpf_prog_type)33)
-
-// When init DB, load & verify bpf prog
-// Verifing the bpf prog is expensive job
-// Thus, at very first of the db flow we need
-// do the bpf things.
-// Also NewDB() is maybe not the point so
-// it is possibly needed to find
-// the db init point.
-int iobpf_bpf_fd;
-
-void inline set_bpf_fd() {
-	// Load & get bpf prog fd
-	struct bpf_object *obj = NULL;
-  struct bpf_program *prog = NULL;
-
-  obj = bpf_object__open_file("iobpf/comp.bpf.o", NULL);
-  if (!obj) { perror("open BPF obj"); exit(1); }
-  
-  printf("After open file\n");
-
-  /* Find program by section/name, then get its fd */
-  prog = bpf_object__next_program(obj, NULL);
-  if (!prog) { printf("no program\n"); exit(1); }
-  
-  /* XRP kernel defines custom program type; enforce if needed */
-  bpf_program__set_type(prog, BPF_PROG_TYPE_IOBPF);
-  bpf_program__set_autoload(prog, true);
-  
-  printf("After set prog\n");
-  
-  if (bpf_object__load(obj)) { perror("load BPF obj"); exit(1); }
-
-  printf("After load obj\n");
-
-  iobpf_bpf_fd = bpf_program__fd(prog);
-}
 
 Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
-
-  set_bpf_fd();
-
   VersionEdit new_db_edit;
   const WriteOptions write_options(Env::IOActivity::kDBOpen);
   Status s = SetupDBId(write_options, /*read_only=*/false, /*is_new_db=*/true,

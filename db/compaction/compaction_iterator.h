@@ -253,8 +253,8 @@ class CompactionIterator {
     uint32_t type = (seqtype & 0xff);
 
     key_ = Slice(key);
-    ikey_ = ParsedInternalKey(key.substr(0, 16), (SequenceNumber)seq, (ValueType)type);
-    current_user_key_ = Slice(key.substr(0, 16));
+    ikey_ = ParsedInternalKey(key.substr(0, userkey_size), (SequenceNumber)seq, (ValueType)type);
+    current_user_key_ = Slice(key.substr(0, userkey_size));
     value_ = Slice(value);
   }
 

@@ -1202,7 +1202,7 @@ static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
 #define IORING_SETUP_IOBPF	(1U << 18)
 #define IORING_OFF_IOBPF_INDEX_BUFFER		0xa0000000ULL
 #define IORING_OFF_IOBPF_RES_BUFFER		0xd0000000ULL
-#define IOBPF_BUF_SIZE (1<<22)
+#define IOBPF_BUF_SIZE (1<<24)
 struct IOBPFInit {
   int uring_fd, bpf_fd;
   IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
@@ -1215,7 +1215,7 @@ struct IOBPFInit {
     p.flags = IORING_SETUP_IOBPF;
     p.resv[0] = bpf_fd;
 
-	  uring_fd = fd = io_uring_setup(32, &p);
+	  uring_fd = fd = io_uring_setup(64, &p);
     if (fd < 0) perror("io_uring ");
     index_arr = (int *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
 		      MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_IOBPF_INDEX_BUFFER);
@@ -1523,8 +1523,9 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   
   // Reconfig existing iobpf instance
   int comp_file_num = itersv.size();
+  fprintf(stderr, "Comp file num : %d\n", comp_file_num);
 
-  bool use_iobpf = (comp_file_num <= 20);
+  bool use_iobpf = (comp_file_num <= 37);
   
   if (use_iobpf) {
     io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
@@ -1544,23 +1545,53 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
             (char*)iobpf_index_arr+IOBPF_BUF_SIZE, idx_arr, for_dbg);
           
           use_iobpf = false;
-          iter->SeekToFirst();
           break;
         }
         ++totalpairs;
         iter->Next();
       }
-      if (!use_iobpf) goto IOBPFFALLBACK;
+      if (!use_iobpf) {
+        for (int j=0;j<comp_file_num;++j)
+          static_cast<IteratorWrapper*>(itersv[j])->GetIter()->GetIndexIter()->SeekToFirst();
+        goto IOBPFFALLBACK;
+      }
       iobpf_index_arr[i] = totalpairs;
       iobpf_index_arr[i+comp_file_num] = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetFD(); 
-      iter->SeekToFirst();
     }
+
+    // Verify Index Arr
+    // int for_dbg2 = 0;
+    // idx_arr = (int *)iobpf_index_arr + comp_file_num*2;
+    // for (int i=0;i<comp_file_num;++i) {
+    //   auto iter = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetIndexIter();
+    //   int totalpairs = 0;
+    
+    //   while(iter->Valid()) {
+    //     if((__uint64_t)*(idx_arr++) != iter->value().handle.offset()) fprintf(stderr, "## Idx Arr Err %d\n", for_dbg2);
+    //     if((__uint64_t)*(idx_arr++) != iter->value().handle.size()) fprintf(stderr, "## Idx Arr Err %d\n", for_dbg2);
+    //     ++for_dbg2;
+    //     if((char*)iobpf_index_arr+IOBPF_BUF_SIZE-100 <= (char*) idx_arr) {
+    //       fprintf(stderr,"#Second Error: index buffer overflow %p %p total pairs %d#\n",
+    //         (char*)iobpf_index_arr+IOBPF_BUF_SIZE, idx_arr, for_dbg2);
+    //       iter->SeekToFirst();
+    //       break;
+    //     }
+    //     ++totalpairs;
+    //     iter->Next();
+    //   }
+    //   if(iobpf_index_arr[i] != totalpairs) fprintf(stderr, "## Idx pair # error %d\n", for_dbg2);
+    //   if(iobpf_index_arr[i+comp_file_num] != static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetFD()) 
+    //     fprintf(stderr, "## Idx fd error %d\n", for_dbg2);
+    //   iter->SeekToFirst();
+    // }
+
     // fprintf(stderr,"#Total idxs %d#\n", for_dbg);
+
     int iobpf_have_read = 0, iobpf_have_gotten = 0;
     int total_kvs = 0;
 
 
-    std::string prev_for_dbg;
+    // std::string prev_for_dbg;
     int iobpf_offset = 0;
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
       std::string keystr(iobpf_res_arr + iobpf_offset, 24);
@@ -1585,8 +1616,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         }
       }
       
-      int dbg_cnt = 0;
-      if (dbg_cnt++ < 100 && (res1 != -1 || res2 != -1)) {
+      if (res1 != -1 || res2 != -1) {
         fprintf(stderr, "#Err %d %d %d#\n", res1, res2, total_kvs);
         for (int i=0;i<16;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
         fprintf(stderr, "\n");
@@ -1601,7 +1631,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
-      prev_for_dbg = keystr; */
+      prev_for_dbg = keystr;  */
 
       c_iter->SetKeysAndValue(keystr, valstr, 16);
       
@@ -1614,7 +1644,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       // else 
       //   fprintf(stderr, "#More kvs %d#\n", total_kvs);
 
-      if (!status.ok()) {
+      // In case of db terminated
+      if (!status.ok() || !c_iter->Valid()) {
         break;
       }
     }

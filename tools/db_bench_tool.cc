@@ -1817,6 +1817,8 @@ DEFINE_bool(track_and_verify_wals_in_manifest, false,
 
 DEFINE_bool(track_and_verify_wals, false, "See Options.track_and_verify_wals");
 
+DEFINE_bool(enable_iobpf, false, "Enable IOBPF");
+
 namespace ROCKSDB_NAMESPACE {
 namespace {
 static Status CreateMemTableRepFactory(
@@ -4763,6 +4765,7 @@ class Benchmark {
     options.block_protection_bytes_per_key =
         FLAGS_block_protection_bytes_per_key;
     options.paranoid_memory_checks = FLAGS_paranoid_memory_checks;
+    options.enable_iobpf = FLAGS_enable_iobpf;
   }
 
   void InitializeOptionsGeneral(Options* opts, ToolHooks& hooks) {

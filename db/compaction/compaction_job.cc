@@ -1155,12 +1155,12 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
 // Because this job is completed once only
 // when a compaction job thread created.
 
-int inline get_load_bpf_fd() {
+int inline get_load_bpf_fd(const std::string& iobpf_path) {
 	// Load & get bpf prog fd
 	struct bpf_object *obj = NULL;
   struct bpf_program *prog = NULL;
 
-  obj = bpf_object__open_file("iobpf/comp.bpf.o", NULL);
+  obj = bpf_object__open_file(iobpf_path.c_str(), NULL);
   if (!obj) { perror("open BPF obj"); exit(1); }
   
   // fprintf(stderr, "After open file\n");
@@ -1205,9 +1205,9 @@ static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
 #define IOBPF_BUF_SIZE (1<<24)
 struct IOBPFInit {
   int uring_fd, bpf_fd;
-  IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
+  IOBPFInit(int& fd, int*& index_arr, char*& res_arr, const std::string& iobpf_path) {
     
-    bpf_fd = get_load_bpf_fd();
+    bpf_fd = get_load_bpf_fd(iobpf_path);
     // fprintf(stderr, "# BPF FD %d\n", bpf_fd);
 
     struct io_uring_params p;
@@ -1259,7 +1259,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   thread_local char * iobpf_res_arr;  
   // Create & Init iobpf instance
   thread_local IOBPFInit init_iobpf_per_thread(
-    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr);
+    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr, sub_compact->compaction->mutable_cf_options().iobpf_path);
   
   assert(sub_compact);
   assert(sub_compact->compaction);

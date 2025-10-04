@@ -1551,9 +1551,9 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         iter->Next();
       }
       if (!use_iobpf) {
-        for (int j=0;j<comp_file_num;++j)
+        for (int j=0;j<=i;++j)
           static_cast<IteratorWrapper*>(itersv[j])->GetIter()->GetIndexIter()->SeekToFirst();
-        goto IOBPFFALLBACK;
+        break;
       }
       iobpf_index_arr[i] = totalpairs;
       iobpf_index_arr[i+comp_file_num] = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetFD(); 
@@ -1662,12 +1662,11 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     else{  
       fprintf(stderr,"#Too many files: %d, fallback#\n", comp_file_num);
     }
-    goto IOBPFFALLBACK;
   }
 
   // Not using iobpf
-  IOBPFFALLBACK:
-  while (!use_iobpf && !status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
+  if (!use_iobpf) {
+  while (status.ok() && !cfd->IsDropped() && c_iter->Valid()) {
     // Invariant: c_iter.status() is guaranteed to be OK if c_iter->Valid()
     // returns true.
     assert(!end.has_value() ||
@@ -1777,6 +1776,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     }
 #endif  // NDEBUG
   }
+}
 
 
   /* IOBPF test block

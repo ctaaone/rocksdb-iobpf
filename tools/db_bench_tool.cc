@@ -1818,7 +1818,7 @@ DEFINE_bool(track_and_verify_wals_in_manifest, false,
 DEFINE_bool(track_and_verify_wals, false, "See Options.track_and_verify_wals");
 
 DEFINE_bool(enable_iobpf, false, "Enable IOBPF");
-DEFINE_string(iobpf_path, "", "IOBPF path");
+DEFINE_string(iobpf_path, "iobpf/comp.bpf.o", "IOBPF path");
 
 namespace ROCKSDB_NAMESPACE {
 namespace {

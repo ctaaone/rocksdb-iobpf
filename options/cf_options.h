@@ -176,7 +176,8 @@ struct MutableCFOptions {
         bottommost_file_compaction_delay(
             options.bottommost_file_compaction_delay),
         uncache_aggressiveness(options.uncache_aggressiveness),
-        enable_iobpf(options.enable_iobpf) {
+        enable_iobpf(options.enable_iobpf),
+        iobpf_path(options.iobpf_path) {
     RefreshDerivedOptions(options.num_levels, options.compaction_style);
   }
 
@@ -232,7 +233,8 @@ struct MutableCFOptions {
         memtable_max_range_deletions(0),
         bottommost_file_compaction_delay(0),
         uncache_aggressiveness(0),
-        enable_iobpf(false) {}
+        enable_iobpf(false),
+        iobpf_path("") {}
 
   explicit MutableCFOptions(const Options& options);
 
@@ -342,7 +344,7 @@ struct MutableCFOptions {
   uint32_t uncache_aggressiveness;
 
   bool enable_iobpf;
-
+  std::string iobpf_path;
   // Derived options
   // Per-level target file size.
   std::vector<uint64_t> max_file_size;

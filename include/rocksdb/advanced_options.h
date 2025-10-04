@@ -1106,6 +1106,7 @@ struct AdvancedColumnFamilyOptions {
   bool paranoid_memory_checks = false;
 
   bool enable_iobpf = false;
+  std::string iobpf_path;
 
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();

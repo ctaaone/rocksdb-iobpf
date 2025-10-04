@@ -1818,6 +1818,7 @@ DEFINE_bool(track_and_verify_wals_in_manifest, false,
 DEFINE_bool(track_and_verify_wals, false, "See Options.track_and_verify_wals");
 
 DEFINE_bool(enable_iobpf, false, "Enable IOBPF");
+DEFINE_string(iobpf_path, "", "IOBPF path");
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -3031,6 +3032,8 @@ class Benchmark {
     }
 #endif
 #endif
+
+    fprintf(stderr, "IOBPF path: %s\n", FLAGS_iobpf_path.c_str());
   }
 
   static bool KeyExpired(const TimestampEmulator* timestamp_emulator,
@@ -4766,6 +4769,7 @@ class Benchmark {
         FLAGS_block_protection_bytes_per_key;
     options.paranoid_memory_checks = FLAGS_paranoid_memory_checks;
     options.enable_iobpf = FLAGS_enable_iobpf;
+    options.iobpf_path = FLAGS_iobpf_path;
   }
 
   void InitializeOptionsGeneral(Options* opts, ToolHooks& hooks) {

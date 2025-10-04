@@ -4,7 +4,7 @@
 char LICENSE[] SEC("license") = "GPL";
 
 // static struct bpf_iobpf_ctx {
-    #define IOBPF_MAX_FILE_NR 20
+    #define IOBPF_MAX_FILE_NR 37
 //     unsigned int iobpf_file_nr, iobpf_res_off;
 // 	void *iobpf_res;
 // 	void *iobpf_file_det[IOBPF_MAX_FILE_NR];	// Must be allocated and freed
@@ -28,7 +28,6 @@ char LICENSE[] SEC("license") = "GPL";
 static unsigned int restart_off[IOBPF_MAX_FILE_NR];
 
 static int comp_func(int index, struct bpf_iobpf_ctx * ctx) {
-    offsetof(struct bpf_iobpf_ctx, prev_ctx);
     unsigned int * need_read = ctx->iobpf_file_need_read;
     int * res = (int*)(ctx->iobpf_res);
     int res_off = ctx->iobpf_res_off;

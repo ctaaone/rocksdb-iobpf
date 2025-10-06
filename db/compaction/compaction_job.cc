@@ -1237,7 +1237,7 @@ struct IOBPFInit {
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
     // fprintf(stderr, "$%d %d$\n", have_read, have_gotten);
-    int res = io_uring_enter(ring_fd, 0, 0, 0);
+    int res = io_uring_enter(ring_fd, (1<<20), 0, 0);
     // fprintf(stderr, "$%d$\n", res);
     if (res == 0) return 0;
     have_gotten = res;
@@ -1516,7 +1516,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       static_cast<void*>(const_cast<Compaction*>(sub_compact->compaction)));
   uint64_t last_cpu_micros = prev_cpu_micros;
 
-
+// #define IOBPF_COMP_CHECK
   
   fprintf(stderr, "Compaction Start, Input Levels %lu\n", sub_compact->compaction->num_input_levels());
   auto itersv = c_iter->GetInput()->GetIter()->GetIters();
@@ -1557,6 +1557,9 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       }
       iobpf_index_arr[i] = totalpairs;
       iobpf_index_arr[i+comp_file_num] = static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetFD(); 
+      #ifdef IOBPF_COMP_CHECK
+        static_cast<IteratorWrapper*>(itersv[i])->GetIter()->GetIndexIter()->SeekToFirst();
+      #endif
     }
 
     // Verify Index Arr
@@ -1590,15 +1593,17 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     int iobpf_have_read = 0, iobpf_have_gotten = 0;
     int total_kvs = 0;
 
+    #ifdef IOBPF_COMP_CHECK
+    std::string prev_for_dbg;
+    #endif
 
-    // std::string prev_for_dbg;
     int iobpf_offset = 0;
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
       std::string keystr(iobpf_res_arr + iobpf_offset, 24);
       std::string valstr(iobpf_res_arr + iobpf_offset + 24, 1024);
       ++total_kvs;
-      
-      /* Test
+       
+      #ifdef IOBPF_COMP_CHECK
       int res1 = memcmp(c_iter->key().data(), keystr.c_str(), c_iter->key().size()-8);
       res1 = -1;
       for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
@@ -1631,29 +1636,36 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
-      prev_for_dbg = keystr;  */
+      prev_for_dbg = keystr;
+      #endif
 
+      #ifndef IOBPF_COMP_CHECK
       c_iter->SetKeysAndValue(keystr, valstr, 16);
+      #endif
       
       // Call AddToOutput with appropriate compaction states.
       // Version 10.1.3 uses use_proximal_output variable,
       // which needs to understand. But set false for now.
       status = sub_compact->AddToOutput(*c_iter, false, open_file_func, close_file_func);
       
-      // if(c_iter->Valid()) c_iter->Next();
-      // else 
-      //   fprintf(stderr, "#More kvs %d#\n", total_kvs);
+      #ifdef IOBPF_COMP_CHECK
+      if(c_iter->Valid()) c_iter->Next();
+      else 
+        fprintf(stderr, "#More kvs %d#\n", total_kvs);
+      #endif
 
       // In case of db terminated
       if (!status.ok() || !c_iter->Valid()) {
         break;
       }
     }
-    // int dropped = 0;
-    // while (c_iter->Valid()) {
-    //   c_iter->Next(); ++dropped;
-    // }
-    // if (dropped) fprintf(stderr, "#KVS DROPED %d\n", dropped);
+    #ifdef IOBPF_COMP_CHECK
+    int dropped = 0;
+    while (c_iter->Valid()) {
+      c_iter->Next(); ++dropped;
+    }
+    if (dropped) fprintf(stderr, "#KVS DROPED %d\n", dropped);
+    #endif
   }
   else {
     if (mutable_cf_options.enable_iobpf == false) {

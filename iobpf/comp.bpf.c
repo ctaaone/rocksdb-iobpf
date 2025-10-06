@@ -35,7 +35,7 @@ static int comp_func(int index, struct bpf_iobpf_ctx * ctx) {
     
     /* Assertion Part */
     if (file_nr > IOBPF_MAX_FILE_NR ||
-    res_off < 0 || res_off > (1<<15) - IKEY_SIZE - VALUE_SIZE) return 1;
+    res_off < 0 || res_off > (1<<23) - IKEY_SIZE - VALUE_SIZE) return 1;
     
     int here = -1;
 

@@ -4,7 +4,7 @@
 char LICENSE[] SEC("license") = "GPL";
 
 // static struct bpf_iobpf_ctx {
-    #define IOBPF_MAX_FILE_NR 37
+    #define IOBPF_MAX_FILE_NR 100
 //     unsigned int iobpf_file_nr, iobpf_res_off;
 // 	void *iobpf_res;
 // 	void *iobpf_file_det[IOBPF_MAX_FILE_NR];	// Must be allocated and freed
@@ -14,7 +14,7 @@ char LICENSE[] SEC("license") = "GPL";
 //     char prev_ctx[24];
 // };
 
-#define MAX_LOOP 20
+#define MAX_LOOP 400
 #define KEY_SIZE 16
 #define IKEY_SIZE (KEY_SIZE+8)
 #define FULLKEY_SIZE (IKEY_SIZE+4)  // + var 64int
@@ -22,6 +22,9 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define BLOCK_SIZE 4096 // For now,,,
 #define BUF_LIM ((1<<13) - FULLKEY_SIZE - VALUE_SIZE - 2000) // Padding
+
+
+#define RES_LIM (1<<23) // Maximum size of res buf. Need to resize when changed
 
 // #define PRINT_MSG
 
@@ -35,7 +38,7 @@ static int comp_func(int index, struct bpf_iobpf_ctx * ctx) {
     
     /* Assertion Part */
     if (file_nr > IOBPF_MAX_FILE_NR ||
-    res_off < 0 || res_off > (1<<23) - IKEY_SIZE - VALUE_SIZE) return 1;
+    res_off < 0 || res_off > RES_LIM - IKEY_SIZE - VALUE_SIZE) return 1;
     
     int here = -1;
 

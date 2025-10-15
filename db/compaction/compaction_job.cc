@@ -1212,10 +1212,11 @@ struct IOBPFInit {
 
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
+    // p.flags = IORING_SETUP_IOBPF | IORING_SETUP_IOPOLL;
     p.flags = IORING_SETUP_IOBPF;
     p.resv[0] = bpf_fd;
 
-	  uring_fd = fd = io_uring_setup(64, &p);
+	  uring_fd = fd = io_uring_setup(128, &p);
     if (fd < 0) perror("io_uring ");
     index_arr = (int *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
 		      MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_IOBPF_INDEX_BUFFER);
@@ -1237,7 +1238,7 @@ struct IOBPFInit {
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
     // fprintf(stderr, "$%d %d$\n", have_read, have_gotten);
-    int res = io_uring_enter(ring_fd, (1<<20), 0, 0);
+    int res = io_uring_enter(ring_fd, (1<<14), 0, 0);
     // fprintf(stderr, "$%d$\n", res);
     if (res == 0) return 0;
     have_gotten = res;
@@ -1525,7 +1526,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   int comp_file_num = itersv.size();
   fprintf(stderr, "Comp file num : %d\n", comp_file_num);
 
-  bool use_iobpf = (comp_file_num <= 37) && mutable_cf_options.enable_iobpf == true;
+  bool use_iobpf = (comp_file_num <= 100) && mutable_cf_options.enable_iobpf == true;
   
   if (use_iobpf) {
     io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
@@ -1598,6 +1599,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     #endif
 
     int iobpf_offset = 0;
+    if (use_iobpf) {
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
       std::string keystr(iobpf_res_arr + iobpf_offset, 24);
       std::string valstr(iobpf_res_arr + iobpf_offset + 24, 1024);
@@ -1659,6 +1661,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         break;
       }
     }
+  }
     #ifdef IOBPF_COMP_CHECK
     int dropped = 0;
     while (c_iter->Valid()) {

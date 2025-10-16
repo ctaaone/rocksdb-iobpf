@@ -1585,7 +1585,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   int comp_file_num = itersv.size();
   fprintf(stderr, "Comp file num : %d\n", comp_file_num);
 
-  bool use_iobpf = (comp_file_num <= 100) && mutable_cf_options.enable_iobpf == true;
+  bool use_iobpf = (comp_file_num <= 50) && mutable_cf_options.enable_iobpf == true;
   
   if (use_iobpf) {
     io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);

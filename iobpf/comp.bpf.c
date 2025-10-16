@@ -14,15 +14,17 @@ char LICENSE[] SEC("license") = "GPL";
 //     char prev_ctx[24];
 // };
 
-#define MAX_LOOP 400
+#define MAX_LOOP 40 // Need to tuning
 #define KEY_SIZE 16
 #define IKEY_SIZE (KEY_SIZE+8)
 #define FULLKEY_SIZE (IKEY_SIZE+4)  // + var 64int
 #define VALUE_SIZE 1024
 
 #define BLOCK_SIZE 4096 // For now,,,
-#define BUF_LIM ((1<<13) - FULLKEY_SIZE - VALUE_SIZE - 2000) // Padding
 
+// Must BLOCK_INFOFFSET < BUF_LIM
+#define BUF_LIM ((1<<13) - FULLKEY_SIZE - VALUE_SIZE - 1000) // Padding
+#define BLOCK_INFOFFSET (BLOCK_SIZE+1000)
 
 #define RES_LIM (1<<23) // Maximum size of res buf. Need to resize when changed
 
@@ -135,7 +137,7 @@ bpf_printk("# Prev Key %d [16-23]: "
             ctx->iobpf_block_off[here] += FULLKEY_SIZE + VALUE_SIZE;
             if (ctx->iobpf_block_off[here] >= restart_off[here]) {
                 // ctx->iobpf_file_need_read[here] = 1; // Only kernel modifies
-                ctx->iobpf_block_off[here] = BLOCK_SIZE<<1;
+                ctx->iobpf_block_off[here] = BLOCK_INFOFFSET;
                 return 1;
             }
             return 0;
@@ -151,7 +153,7 @@ bpf_printk("# Prev Key %d [16-23]: "
     ctx->iobpf_block_off[here] += FULLKEY_SIZE + VALUE_SIZE;
     if (ctx->iobpf_block_off[here] >= restart_off[here]) {
         // ctx->iobpf_file_need_read[here] = 1; // Only kernel modifies
-        ctx->iobpf_block_off[here] = BLOCK_SIZE<<1;
+        ctx->iobpf_block_off[here] = BLOCK_INFOFFSET;
         return 1;
     }
 

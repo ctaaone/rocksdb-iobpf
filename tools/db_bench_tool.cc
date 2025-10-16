@@ -8822,6 +8822,10 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     exit(1);
   }
 
+  // Preload iobpf bpf prog
+  ROCKSDB_NAMESPACE::preload_iobpf_bpf_prog(FLAGS_max_background_compactions,
+  std::string(FLAGS_iobpf_path));
+
   ROCKSDB_NAMESPACE::Benchmark benchmark;
   benchmark.Run(hooks);
 

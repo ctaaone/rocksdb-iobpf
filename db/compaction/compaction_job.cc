@@ -1186,6 +1186,11 @@ int inline get_load_bpf_fd(const std::string& iobpf_path) {
 #include <sys/syscall.h>
 #include <linux/io_uring.h>
 #include <unistd.h>
+#include <thread>
+#include <chrono>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
 
 static int inline io_uring_setup(unsigned entries, struct io_uring_params *p)
 {
@@ -1198,16 +1203,70 @@ static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
   return (int)syscall(__NR_io_uring_enter, ring_fd, to_submit,
     min_complete, flags, NULL, 0);
 }
-    
+
+namespace {
+std::mutex g_bpf_fd_mutex;
+std::condition_variable g_bpf_fd_cv;
+std::queue<int> g_bpf_fd_queue;
+}  // namespace
+
+static int get_preload_bpf_fd() {
+  std::unique_lock<std::mutex> lock(g_bpf_fd_mutex);
+  g_bpf_fd_cv.wait(lock, [] { return !g_bpf_fd_queue.empty(); });
+  int fd = g_bpf_fd_queue.front();
+  g_bpf_fd_queue.pop();
+  return fd;
+}
+
+static void store_preload_bpf_fd(int fd) {
+  if (fd < 0) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_bpf_fd_mutex);
+    g_bpf_fd_queue.push(fd);
+  }
+  g_bpf_fd_cv.notify_one();
+}
+
+void preload_iobpf_bpf_prog(int thread_num, const std::string& iobpf_path) {
+  if (thread_num <= 0) {
+    return;
+  }
+
+  auto start = std::chrono::steady_clock::now();
+  fprintf(stderr, "Loading bpf prog...\n");
+
+  std::vector<std::thread> workers;
+  workers.reserve(static_cast<size_t>(thread_num));
+
+  for (int i = 0; i < thread_num; ++i) {
+    workers.emplace_back([&iobpf_path]() {
+      int res = get_load_bpf_fd(iobpf_path);
+
+      store_preload_bpf_fd(res);
+      fprintf(stderr, "eBPF prog FD: %d\n", res);
+    });
+  }
+
+  for (auto& worker : workers) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+  std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+  fprintf(stderr, "Loading bpf prog completed %.2f sec\n", elapsed.count());
+}
+
 #define IORING_SETUP_IOBPF	(1U << 18)
 #define IORING_OFF_IOBPF_INDEX_BUFFER		0xa0000000ULL
 #define IORING_OFF_IOBPF_RES_BUFFER		0xd0000000ULL
 #define IOBPF_BUF_SIZE (1<<24)
 struct IOBPFInit {
   int uring_fd, bpf_fd;
-  IOBPFInit(int& fd, int*& index_arr, char*& res_arr, const std::string& iobpf_path) {
+  IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
     
-    bpf_fd = get_load_bpf_fd(iobpf_path);
+    bpf_fd = get_preload_bpf_fd();
     // fprintf(stderr, "# BPF FD %d\n", bpf_fd);
 
     struct io_uring_params p;
@@ -1260,7 +1319,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   thread_local char * iobpf_res_arr;  
   // Create & Init iobpf instance
   thread_local IOBPFInit init_iobpf_per_thread(
-    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr, sub_compact->compaction->mutable_cf_options().iobpf_path);
+    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr);
   
   assert(sub_compact);
   assert(sub_compact->compaction);

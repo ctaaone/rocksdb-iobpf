@@ -1820,6 +1820,10 @@ DEFINE_bool(track_and_verify_wals, false, "See Options.track_and_verify_wals");
 DEFINE_bool(enable_iobpf, false, "Enable IOBPF");
 DEFINE_string(iobpf_path, "iobpf/comp.bpf.o", "IOBPF path");
 
+DEFINE_uint32(iobpf_hybrid_bound, 0, "Bound (file # or output lv) to perform hybrid bpf program execution.");
+DEFINE_string(iobpf_secondary_path, "iobpf/comp_secondary.bpf.o", "IOBPF secondary prog path");
+
+
 namespace ROCKSDB_NAMESPACE {
 namespace {
 static Status CreateMemTableRepFactory(
@@ -8824,7 +8828,8 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
 
   // Preload iobpf bpf prog
   ROCKSDB_NAMESPACE::preload_iobpf_bpf_prog(FLAGS_max_background_compactions,
-  std::string(FLAGS_iobpf_path));
+    FLAGS_iobpf_hybrid_bound,
+  std::string(FLAGS_iobpf_path), std::string(FLAGS_iobpf_secondary_path));
 
   ROCKSDB_NAMESPACE::Benchmark benchmark;
   benchmark.Run(hooks);

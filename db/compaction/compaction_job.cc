@@ -1208,6 +1208,9 @@ namespace {
 std::mutex g_bpf_fd_mutex;
 std::condition_variable g_bpf_fd_cv;
 std::queue<int> g_bpf_fd_queue;
+std::mutex g_l_bpf_fd_mutex;
+std::condition_variable g_l_bpf_fd_cv;
+std::queue<int> g_l_bpf_fd_queue;
 }  // namespace
 
 static int get_preload_bpf_fd() {
@@ -1229,7 +1232,28 @@ static void store_preload_bpf_fd(int fd) {
   g_bpf_fd_cv.notify_one();
 }
 
-void preload_iobpf_bpf_prog(int thread_num, const std::string& iobpf_path) {
+static int get_preload_l_bpf_fd() {
+  std::unique_lock<std::mutex> lock(g_l_bpf_fd_mutex);
+  g_l_bpf_fd_cv.wait(lock, [] { return !g_l_bpf_fd_queue.empty(); });
+  int fd = g_l_bpf_fd_queue.front();
+  g_l_bpf_fd_queue.pop();
+  return fd;
+}
+
+static void store_preload_l_bpf_fd(int fd) {
+  if (fd < 0) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_l_bpf_fd_mutex);
+    g_l_bpf_fd_queue.push(fd);
+  }
+  g_l_bpf_fd_cv.notify_one();
+}
+static int iobpf_hybrid_bound; // Set only in preload_iobpf_bpf_prog()
+void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound,
+  const std::string& iobpf_path, const std::string& iobpf_second_path) {
+  iobpf_hybrid_bound = hybrid_bound;
   if (thread_num <= 0) {
     return;
   }
@@ -1241,11 +1265,16 @@ void preload_iobpf_bpf_prog(int thread_num, const std::string& iobpf_path) {
   workers.reserve(static_cast<size_t>(thread_num));
 
   for (int i = 0; i < thread_num; ++i) {
-    workers.emplace_back([&iobpf_path]() {
+    workers.emplace_back([&hybrid_bound, &iobpf_path, &iobpf_second_path]() {
       int res = get_load_bpf_fd(iobpf_path);
-
       store_preload_bpf_fd(res);
-      fprintf(stderr, "eBPF prog FD: %d\n", res);
+      if (hybrid_bound == 0)
+        fprintf(stderr, "eBPF prog FD: %d\n", res);
+      else {
+        int l_res = get_load_bpf_fd(iobpf_second_path);
+        store_preload_l_bpf_fd(l_res);
+        fprintf(stderr, "eBPF prog FD: %d %d\n", res, l_res);
+      }
     });
   }
 
@@ -1264,10 +1293,12 @@ void preload_iobpf_bpf_prog(int thread_num, const std::string& iobpf_path) {
 #define IOBPF_BUF_SIZE (1<<24)
 struct IOBPFInit {
   int uring_fd, bpf_fd;
-  IOBPFInit(int& fd, int*& index_arr, char*& res_arr) {
+  int l_uring_fd, l_bpf_fd;
+  IOBPFInit(int& fd, int*& index_arr, char*& res_arr,
+  int& l_fd, int*& l_index_arr, char*& l_res_arr) {
     
     bpf_fd = get_preload_bpf_fd();
-    // fprintf(stderr, "# BPF FD %d\n", bpf_fd);
+    fprintf(stderr, "Get PRI BPF fd %d\n", bpf_fd);
 
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
@@ -1287,9 +1318,32 @@ struct IOBPFInit {
     if (res_arr == MAP_FAILED) {
       perror("mmap");
     }
+    if (iobpf_hybrid_bound) {
+      // Linear-version BPF prog part
+      l_bpf_fd = get_preload_l_bpf_fd();
+      fprintf(stderr, "Get SEC BPF fd %d\n", l_bpf_fd);
+
+      memset(&p, 0, sizeof(p));
+      p.flags = IORING_SETUP_IOBPF;
+      p.resv[0] = l_bpf_fd;
+
+      l_uring_fd = l_fd = io_uring_setup(128, &p);
+      if (l_fd < 0) perror("io_uring ");
+      l_index_arr = (int *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_POPULATE, l_fd, IORING_OFF_IOBPF_INDEX_BUFFER);
+      if (l_index_arr == MAP_FAILED) {
+        perror("mmap");
+      }
+      l_res_arr = (char *)mmap(0, IOBPF_BUF_SIZE, PROT_READ | PROT_WRITE,
+              MAP_SHARED | MAP_POPULATE, l_fd, IORING_OFF_IOBPF_RES_BUFFER);
+      if (l_res_arr == MAP_FAILED) {
+        perror("mmap");
+      }
+    }
   }
   ~IOBPFInit() {
     close(uring_fd);
+    if (iobpf_hybrid_bound) close(l_uring_fd);
   }
 };
 
@@ -1314,12 +1368,16 @@ int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gott
 
 
 void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
-  thread_local int iobpf_uring_fd;
-  thread_local int * iobpf_index_arr;
-  thread_local char * iobpf_res_arr;  
+  thread_local int iobpf_uring_fd_p;  // Primary
+  thread_local int * iobpf_index_arr_p;
+  thread_local char * iobpf_res_arr_p;  
+  thread_local int iobpf_uring_fd_s;  // Secondary
+  thread_local int * iobpf_index_arr_s;
+  thread_local char * iobpf_res_arr_s;  
   // Create & Init iobpf instance
   thread_local IOBPFInit init_iobpf_per_thread(
-    iobpf_uring_fd, iobpf_index_arr, iobpf_res_arr);
+    iobpf_uring_fd_p, iobpf_index_arr_p, iobpf_res_arr_p,
+  iobpf_uring_fd_s, iobpf_index_arr_s, iobpf_res_arr_s);
   
   assert(sub_compact);
   assert(sub_compact->compaction);
@@ -1583,9 +1641,27 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   
   // Reconfig existing iobpf instance
   int comp_file_num = itersv.size();
-  fprintf(stderr, "Comp file num : %d\n", comp_file_num);
 
   bool use_iobpf = (comp_file_num <= 50) && mutable_cf_options.enable_iobpf == true;
+
+  int iobpf_uring_fd;
+  int * iobpf_index_arr;
+  char * iobpf_res_arr;
+
+  int output_level = sub_compact->compaction->output_level();
+  // Execute Secondary BPF Prog (Linear for now)
+  if (iobpf_hybrid_bound != 0 && comp_file_num < iobpf_hybrid_bound) {
+    fprintf(stderr, "(2) Comp file num : %d, output level : %d\n", comp_file_num, output_level);
+    iobpf_uring_fd = iobpf_uring_fd_s;
+    iobpf_index_arr = iobpf_index_arr_s;
+    iobpf_res_arr = iobpf_res_arr_s;
+  } else {  // Execute Primary BPF Prog (Minheap for now)
+    fprintf(stderr, "(1) Comp file num : %d, output level : %d\n", comp_file_num, output_level);
+    iobpf_uring_fd = iobpf_uring_fd_p;
+    iobpf_index_arr = iobpf_index_arr_p;
+    iobpf_res_arr = iobpf_res_arr_p;
+  }
+
   
   if (use_iobpf) {
     io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);

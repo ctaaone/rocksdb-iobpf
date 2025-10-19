@@ -33,7 +33,7 @@ char LICENSE[] SEC("license") = "GPL";
 static unsigned int restart_off[IOBPF_MAX_FILE_NR];
 
 #define MINHEAP_LOOPBOUND 7
-#define MINHEAP_SIZE (IOBPF_MAX_FILE_NR*2 + 1)
+#define MINHEAP_SIZE (IOBPF_MAX_FILE_NR*2 + 2)
 static unsigned int min_heap[MINHEAP_SIZE];
 static unsigned int min_heap_idx;
 static unsigned int target_idx;

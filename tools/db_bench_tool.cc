@@ -1822,6 +1822,7 @@ DEFINE_string(iobpf_path, "iobpf/comp.bpf.o", "IOBPF path");
 
 DEFINE_uint32(iobpf_hybrid_bound, 0, "Bound (file # or output lv) to perform hybrid bpf program execution.");
 DEFINE_string(iobpf_secondary_path, "iobpf/comp_secondary.bpf.o", "IOBPF secondary prog path");
+DEFINE_uint32(iobpf_res_buf_size, 1048576, "Size of iobpf result buffer.");
 
 
 namespace ROCKSDB_NAMESPACE {
@@ -8828,7 +8829,7 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
 
   // Preload iobpf bpf prog
   ROCKSDB_NAMESPACE::preload_iobpf_bpf_prog(FLAGS_max_background_compactions,
-    FLAGS_iobpf_hybrid_bound,
+    FLAGS_iobpf_hybrid_bound, FLAGS_iobpf_res_buf_size,
   std::string(FLAGS_iobpf_path), std::string(FLAGS_iobpf_secondary_path));
 
   ROCKSDB_NAMESPACE::Benchmark benchmark;

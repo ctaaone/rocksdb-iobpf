@@ -1251,9 +1251,11 @@ static void store_preload_l_bpf_fd(int fd) {
   g_l_bpf_fd_cv.notify_one();
 }
 static int iobpf_hybrid_bound; // Set only in preload_iobpf_bpf_prog()
-void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound,
+static int iobpf_res_buf_size;
+void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound, int res_buf_size,
   const std::string& iobpf_path, const std::string& iobpf_second_path) {
   iobpf_hybrid_bound = hybrid_bound;
+  iobpf_res_buf_size = res_buf_size;
   if (thread_num <= 0) {
     return;
   }
@@ -1351,7 +1353,7 @@ struct IOBPFInit {
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
     // fprintf(stderr, "$%d %d$\n", have_read, have_gotten);
-    int res = io_uring_enter(ring_fd, (1<<14), 0, 0);
+    int res = io_uring_enter(ring_fd, iobpf_res_buf_size, 0, 0);
     // fprintf(stderr, "$%d$\n", res);
     if (res == 0) return 0;
     have_gotten = res;
@@ -1662,6 +1664,20 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     iobpf_res_arr = iobpf_res_arr_p;
   }
 
+  if (use_iobpf) {
+    int64_t total_data_blocks = 0;
+    const TablePropertiesCollection& input_tp =
+        sub_compact->compaction->GetInputTableProperties();
+    for (const auto& entry : input_tp) {
+      if (entry.second) {
+        total_data_blocks += entry.second->num_data_blocks;
+      }
+    }
+    if (comp_file_num*2*4 + total_data_blocks*2*4 >= IOBPF_BUF_SIZE - 1000) {
+      use_iobpf = false;
+      fprintf(stderr,"#Not enough index buff%ld#\n", total_data_blocks);
+    }
+  }
   
   if (use_iobpf) {
     io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
@@ -1677,7 +1693,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         *(idx_arr++) = iter->value().handle.size();
         ++for_dbg;
         if((char*)iobpf_index_arr+IOBPF_BUF_SIZE-100 <= (char*) idx_arr) {
-          fprintf(stderr,"#Error: index buffer overflow %p %p total pairs %d#\n",
+          fprintf(stderr,"#Error: index buffer overflow (predict fail!) %p %p total pairs %d#\n",
             (char*)iobpf_index_arr+IOBPF_BUF_SIZE, idx_arr, for_dbg);
           
           use_iobpf = false;

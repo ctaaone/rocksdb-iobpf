@@ -1198,10 +1198,10 @@ static int inline io_uring_setup(unsigned entries, struct io_uring_params *p)
 }
 
 static int inline io_uring_enter(int ring_fd, unsigned int to_submit,
-  unsigned int min_complete, unsigned int flags)
+  unsigned int min_complete, unsigned int flags, unsigned int extra_arg)
 {
   return (int)syscall(__NR_io_uring_enter, ring_fd, to_submit,
-    min_complete, flags, NULL, 0);
+    min_complete, flags, NULL, extra_arg);
 }
 
 namespace {
@@ -1252,10 +1252,15 @@ static void store_preload_l_bpf_fd(int fd) {
 }
 static int iobpf_hybrid_bound; // Set only in preload_iobpf_bpf_prog()
 static int iobpf_res_buf_size;
+static uint iobpf_readahead_size;
+static bool iobpf_use_early_cache_drop;
 void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound, int res_buf_size,
+  uint readahead_size, bool use_early_cache_drop,
   const std::string& iobpf_path, const std::string& iobpf_second_path) {
   iobpf_hybrid_bound = hybrid_bound;
   iobpf_res_buf_size = res_buf_size;
+  iobpf_readahead_size = readahead_size;
+  iobpf_use_early_cache_drop = use_early_cache_drop;
   if (thread_num <= 0) {
     return;
   }
@@ -1353,7 +1358,10 @@ struct IOBPFInit {
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
     // fprintf(stderr, "$%d %d$\n", have_read, have_gotten);
-    int res = io_uring_enter(ring_fd, iobpf_res_buf_size, 0, 0);
+    // Use to config cache readahead for now
+    unsigned int iobpf_extra_arg = iobpf_readahead_size - (iobpf_readahead_size&1);
+    if (iobpf_use_early_cache_drop) iobpf_extra_arg += 1;
+    int res = io_uring_enter(ring_fd, iobpf_res_buf_size, 0, 0, iobpf_extra_arg);
     // fprintf(stderr, "$%d$\n", res);
     if (res == 0) return 0;
     have_gotten = res;
@@ -1680,7 +1688,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   }
   
   if (use_iobpf) {
-    io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS);
+    io_uring_enter(iobpf_uring_fd, comp_file_num, 0, IORING_ENTER_GETEVENTS, 0);
     int for_dbg = 0;
     // Set index buffer for iobpf instance
     int * idx_arr = (int *)iobpf_index_arr + comp_file_num*2;

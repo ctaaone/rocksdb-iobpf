@@ -20,7 +20,7 @@ char LICENSE[] SEC("license") = "GPL";
 #define FULLKEY_SIZE (IKEY_SIZE+4)  // + var 64int
 #define VALUE_SIZE 1024
 
-#define BLOCK_SIZE 4096 // For now,,,
+#define BLOCK_SIZE 7168 // For now,,,
 
 // Must BLOCK_INFOFFSET < BUF_LIM
 #define BUF_LIM ((1<<13) - FULLKEY_SIZE - VALUE_SIZE - 1000) // Padding

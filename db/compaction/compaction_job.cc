@@ -1302,15 +1302,18 @@ struct IOBPFInit {
   int uring_fd, bpf_fd;
   int l_uring_fd, l_bpf_fd;
   IOBPFInit(int& fd, int*& index_arr, char*& res_arr,
-  int& l_fd, int*& l_index_arr, char*& l_res_arr) {
+  int& l_fd, int*& l_index_arr, char*& l_res_arr, bool enable_iopoll) {
     
     bpf_fd = get_preload_bpf_fd();
     fprintf(stderr, "Get PRI BPF fd %d\n", bpf_fd);
 
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
-    // p.flags = IORING_SETUP_IOBPF | IORING_SETUP_IOPOLL;
     p.flags = IORING_SETUP_IOBPF;
+    if (enable_iopoll) {
+      fprintf(stderr, "IOBPF: IOPOLL ON\n");
+      p.flags |= IORING_SETUP_IOPOLL;
+    }
     p.resv[0] = bpf_fd;
 
 	  uring_fd = fd = io_uring_setup(128, &p);
@@ -1332,6 +1335,10 @@ struct IOBPFInit {
 
       memset(&p, 0, sizeof(p));
       p.flags = IORING_SETUP_IOBPF;
+      if (enable_iopoll) {
+        fprintf(stderr, "IOBPF: IOPOLL ON\n");
+        p.flags |= IORING_SETUP_IOPOLL;
+      }
       p.resv[0] = l_bpf_fd;
 
       l_uring_fd = l_fd = io_uring_setup(128, &p);
@@ -1362,8 +1369,11 @@ int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gott
     unsigned int iobpf_extra_arg = iobpf_readahead_size - (iobpf_readahead_size&1);
     if (iobpf_use_early_cache_drop) iobpf_extra_arg += 1;
     int res = io_uring_enter(ring_fd, iobpf_res_buf_size, 0, 0, iobpf_extra_arg);
-    // fprintf(stderr, "$%d$\n", res);
+    // fprintf(stderr, "#IOBPF RES %d\n", res);
     if (res == 0) return 0;
+    if (res < 0) {
+      fprintf(stderr, "IOBPF returned %d\n", res);
+    }
     have_gotten = res;
     have_read = 24 + 1024;
     offset = 0;
@@ -1387,7 +1397,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   // Create & Init iobpf instance
   thread_local IOBPFInit init_iobpf_per_thread(
     iobpf_uring_fd_p, iobpf_index_arr_p, iobpf_res_arr_p,
-  iobpf_uring_fd_s, iobpf_index_arr_s, iobpf_res_arr_s);
+  iobpf_uring_fd_s, iobpf_index_arr_s, iobpf_res_arr_s, db_options_.use_direct_reads);
   
   assert(sub_compact);
   assert(sub_compact->compaction);

@@ -1,3 +1,10 @@
+# Resystance Implementation
+
+This repository contains the implementation of **Resystance**, which accompanies the submitted paper *“RESYSTANCE: Unleashing Hidden Performance of Compaction in LSM-trees via eBPF”* submitted to the **ICDE'26 2nd round**.  
+
+The implementation is built on top of **RocksDB v10.1.3**.
+
+
 ## RocksDB: A Persistent Key-Value Store for Flash and RAM Storage
 
 [![CircleCI Status](https://circleci.com/gh/facebook/rocksdb.svg?style=svg)](https://circleci.com/gh/facebook/rocksdb)

@@ -111,7 +111,7 @@ class LevelCompactionBuilder {
   //
   // Returns true if `inputs` is populated with a span of files to be compacted;
   // otherwise, returns false.
-  bool PickIntraL0Compaction();
+  [[maybe_unused]] bool PickIntraL0Compaction();
 
   // When total L0 size is small compared to Lbase, try to pick intra-L0
   // compaction starting from the newest L0 file. This helps to prevent
@@ -120,7 +120,7 @@ class LevelCompactionBuilder {
   // Returns true iff an intra-L0 compaction is picked.
   // `start_level_inputs_` and `output_level_` will be updated accordingly if
   // a compaction is picked.
-  bool PickSizeBasedIntraL0Compaction();
+  [[maybe_unused]] bool PickSizeBasedIntraL0Compaction();
 
   // Return true if TrivialMove is extended. `start_index` is the index of
   // the initial file picked, which should already be in `start_level_inputs_`.
@@ -240,11 +240,11 @@ void LevelCompactionBuilder::SetupInitialFiles() {
           // In these cases, to reduce L0 file count and thus reduce likelihood
           // of write stalls, we can attempt compacting a span of files within
           // L0.
-          if (PickIntraL0Compaction()) {
-            output_level_ = 0;
-            compaction_reason_ = CompactionReason::kLevelL0FilesNum;
-            break;
-          }
+          //if (PickIntraL0Compaction()) {
+          //  output_level_ = 0;
+          //  compaction_reason_ = CompactionReason::kLevelL0FilesNum;
+          //  break;
+          //}
         }
       }
     } else {
@@ -794,9 +794,9 @@ bool LevelCompactionBuilder::PickFileToCompact() {
   // being compacted at level 0.
   if (start_level_ == 0 &&
       !compaction_picker_->level0_compactions_in_progress()->empty()) {
-    if (PickSizeBasedIntraL0Compaction()) {
-      return true;
-    }
+    //if (PickSizeBasedIntraL0Compaction()) {
+    //  return true;
+    //}
     TEST_SYNC_POINT("LevelCompactionPicker::PickCompactionBySize:0");
     return false;
   }
@@ -809,9 +809,9 @@ bool LevelCompactionBuilder::PickFileToCompact() {
   if (TryPickL0TrivialMove()) {
     return true;
   }
-  if (start_level_ == 0 && PickSizeBasedIntraL0Compaction()) {
-    return true;
-  }
+  //if (start_level_ == 0 && PickSizeBasedIntraL0Compaction()) {
+  //  return true;
+  //}
 
   const std::vector<FileMetaData*>& level_files =
       vstorage_->LevelFiles(start_level_);

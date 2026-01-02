@@ -93,6 +93,17 @@
 #include "utilities/merge_operators/sortlist.h"
 #include "utilities/persistent_cache/block_cache_tier.h"
 
+#include "ycsbcore/client.h"
+#include "ycsbcore/core_workload.h"
+#include "ycsbcore/countdown_latch.h"
+#include "ycsbcore/db_factory.h"
+#include "ycsbcore/measurements.h"
+#include "ycsbcore/timer.h"
+#include "ycsbcore/utils.h"
+
+// Global variable: Stores the time taken in InitWorkload (in microseconds)
+static uint64_t g_init_workload_time_us = 0;
+
 #ifdef MEMKIND
 #include "memory/memkind_kmem_allocator.h"
 #endif
@@ -1826,6 +1837,11 @@ DEFINE_uint32(iobpf_res_buf_size, 1048576, "Size of iobpf result buffer.");
 DEFINE_uint32(iobpf_readahead_size, 2097152, "Size of iobpf readahead size. Aligned to an even number.");
 DEFINE_bool(iobpf_use_early_cache_drop, false, "Use early compaction cache drop.");
 
+DEFINE_int64(load_duration, 0, "The loading duration of YCSB");
+DEFINE_string(ycsb_workload, "", "The workload of YCSB");
+DEFINE_int64(ycsb_request_speed, 100, "The request speed of YCSB, in MB/s");
+DEFINE_int64(load_num, 100000, "Num of operations in loading phrase");
+DEFINE_int64(running_num, 100000, "Num of operations in running phrase");
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -2387,9 +2403,13 @@ class Stats {
                   clock_->TimeToString(now / 1000000).c_str(), id_,
                   done_ - last_report_done_, done_,
                   (done_ - last_report_done_) / (usecs_since_last / 1000000.0),
-                  done_ / ((now - start_) / 1000000.0),
+                  done_ / ((now - start_ - g_init_workload_time_us) / 1000000.0),
                   (now - last_report_finish_) / 1000000.0,
-                  (now - start_) / 1000000.0);
+                  (now - start_ - g_init_workload_time_us) / 1000000.0);
+
+                  std::string level_stats;
+                  db->GetProperty("rocksdb.levelstats", &level_stats);
+                  std::cout << level_stats << std::endl;
 
           if (id_ == 0 && FLAGS_stats_per_interval) {
             std::string stats;
@@ -3793,7 +3813,21 @@ class Benchmark {
         method = &Benchmark::Backup;
       } else if (name == "restore") {
         method = &Benchmark::Restore;
-      } else if (!name.empty()) {  // No error message for empty name
+      } else if (name == "ycsb") {
+        fresh_db = true;
+        method = &Benchmark::YCSBIntegrate;
+      } else if (name == "ycsb_load") {
+        fresh_db = true;
+        method = &Benchmark::YCSBLoader;
+      } else if (name == "ycsb_run") {
+        fresh_db = false;
+        method = &Benchmark::YCSBRunner;
+      }  else if (name == "bgYCSBrun") {
+        num_threads++;
+        fresh_db = true;
+        method = &Benchmark::BGYCSBRun;
+      }  
+      else if (!name.empty()) {  // No error message for empty name
         fprintf(stderr, "unknown benchmark '%s'\n", name.c_str());
         ErrorExit();
       }
@@ -5088,6 +5122,201 @@ class Benchmark {
 
   void WriteUniqueRandom(ThreadState* thread) {
     DoWrite(thread, UNIQUE_RANDOM);
+  }
+
+  void YCSBWorking(ThreadState* thread, ycsbc::CoreWorkload* workload, int load,
+                   int run) {
+    int remain_loading = FLAGS_load_num;
+    int remain_running = FLAGS_running_num;
+    const int test_duration = FLAGS_duration;
+    int64_t ops_per_stage = 1;
+
+    // load first, then run
+    Duration loading_duration(FLAGS_load_duration, remain_loading, ops_per_stage);
+    Duration running_duration(test_duration, remain_running, ops_per_stage);
+    int stage = 0;
+    //    WriteBatch batch;
+    Status s;
+    RandomGenerator gen;
+    int64_t bytes = 0;
+    Duration duration = loading_duration;
+    rocksdb::ReadOptions r_op = ReadOptions(read_options_);
+    rocksdb::WriteOptions w_op = WriteOptions(write_options_);
+
+    // AllocateKey로 메모리 할당
+    std::unique_ptr<const char[]> key_guard;
+
+    if (load) {
+      while (!duration.Done(entries_per_batch_)) {
+        DB* db = SelectDB(thread);
+        if (duration.GetStage() != stage) {
+          stage = duration.GetStage();
+          if (db_.db != nullptr) {
+            db_.CreateNewCf(open_options_, stage);
+          } else {
+            for (auto& input_db : multi_dbs_) {
+              input_db.CreateNewCf(open_options_, stage);
+            }
+          }
+        }
+        // GetHashValue()로 해시된 key_num 가져오기
+        [[maybe_unused]] uint64_t hash_value = workload->GetHashValue();
+        //hash_value %= FLAGS_load_num;
+        // 해시 값을 num_keys 범위로 제한 (GenerateKeyFromInt가 제대로 작동하도록)
+        // FLAGS_num 대신 FLAGS_load_num을 사용해야 할 수도 있음
+        //uint64_t safe_hash = hash_value % FLAGS_num;
+        
+        Slice key = AllocateKey(&key_guard);
+        
+        // GenerateKeyFromInt로 DoWrite와 동일한 방식으로 key 생성
+        GenerateKeyFromInt(hash_value, FLAGS_load_num, &key);
+        Slice val = gen.Generate();
+
+        //fprintf(stderr, "[DEBUG] hash_value %lu, key: %s, key_size: %ld, val_size: %ld\n", hash_value , key.ToString().c_str(), key.ToString().size(), val.size());
+
+        db_.db->Put(w_op, key, val);
+
+        int64_t batch_bytes = 0;
+        for (int64_t j = 0; j < entries_per_batch_; j++) {
+          batch_bytes += val.size() + key.size();
+          bytes += val.size() + key.size();
+        }
+        if (thread->shared->write_rate_limiter.get() != nullptr) {
+          thread->shared->write_rate_limiter->Request(
+              batch_bytes, Env::IO_HIGH, nullptr /* stats */,
+              RateLimiter::OpType::kWrite);
+          thread->stats.ResetLastOpTime();
+        }
+        thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kWrite);
+      }
+      thread->stats.AddBytes(bytes);
+    }
+
+    if (run) {
+      duration = running_duration;
+
+      Status op_status;
+      int read_count = 0;
+      int found_count = 0;
+      int blind_updates = 0;
+      while (!duration.Done(1)) {
+        if (duration.GetStage() != stage) {
+          stage = duration.GetStage();
+          if (db_.db != nullptr) {
+            db_.CreateNewCf(open_options_, stage);
+          } else {
+            for (auto& db : multi_dbs_) {
+              db.CreateNewCf(open_options_, stage);
+            }
+          }
+        }
+        std::string data;
+        uint64_t key_num = workload->NextTransactionKeyNum();
+        key_num = workload->GetHashValue(key_num);
+        Slice key = AllocateKey(&key_guard);
+        // GenerateKeyFromInt로 DoWrite와 동일한 방식으로 key 생성
+        GenerateKeyFromInt(key_num, FLAGS_load_num, &key);  
+
+
+        DB* db = SelectDB(thread);
+        switch (workload->NextOp()) {
+          case ycsbc::READ: {
+            op_status = db_.db->Get(r_op, key, &data);
+            if (op_status.ok()) {
+              found_count++;
+              bytes += key.size() + data.size();
+            }
+            read_count++;
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kRead);
+          } break;
+          case ycsbc::UPDATE: {
+            Slice val = gen.Generate();
+            // In rocksdb, update is just another put operation.
+            op_status = db_.db->Put(w_op, key, val);
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kUpdate);
+          } break;
+          case ycsbc::INSERT: {
+            Slice val = gen.Generate();
+            // In rocksdb, update is just another put operation.
+            op_status = db_.db->Put(w_op, key, val);
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kWrite);
+          } break;
+          case ycsbc::SCAN: {
+            Iterator* db_iter = db_.db->NewIterator(rocksdb::ReadOptions());
+            db_iter->Seek(key);
+            int len = workload->scan_len_chooser_->Next();
+            for (int i = 0; db_iter->Valid() && i < len; i++) {
+              data = db_iter->value().ToString();
+              db_iter->Next();
+            }
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kSeek);
+            delete db_iter;
+          } break;
+          case ycsbc::READMODIFYWRITE: {
+            op_status = db_.db->Get(r_op, key, &data);
+            read_count++;
+            if (op_status.IsNotFound()) {
+              blind_updates++;
+            }
+            Slice val = gen.Generate();
+            op_status = db_.db->Put(w_op, key, val);
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kUpdate);
+          } break;
+          case ycsbc::DELETE: {
+            op_status = db_.db->Delete(w_op, key);
+            thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kDelete);
+          } break;
+          case ycsbc::MAXOPTYPE:
+            throw ycsbc::utils::Exception(
+                "Operation request is not recognized!");
+        }
+      thread->stats.AddBytes(bytes);
+      }
+    std::cout << "found count / read count " << found_count << " / " << read_count << std::endl;
+    }
+  }
+
+  void InitWorkload(ycsbc::CoreWorkload& wl, ycsbc::utils::Properties& props) {
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    if (!FLAGS_ycsb_workload.empty()) {
+      std::ifstream input(FLAGS_ycsb_workload);
+      props.Load(input);
+    }
+    props.SetProperty(ycsbc::CoreWorkload::RECORD_COUNT_PROPERTY,
+                      std::to_string(FLAGS_load_num));
+    props.SetProperty(ycsbc::CoreWorkload::OPERATION_COUNT_PROPERTY,
+                      std::to_string(FLAGS_running_num));
+    wl.Init(props);
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
+    g_init_workload_time_us = duration.count();  // micro seconds
+  }
+  void YCSBLoader(ThreadState* thread) {
+    ycsbc::CoreWorkload wl;
+    ycsbc::utils::Properties props;
+    InitWorkload(wl, props);
+    YCSBWorking(thread, &wl, true, false);
+  }
+  void YCSBRunner(ThreadState* thread) {
+    ycsbc::CoreWorkload wl;
+    ycsbc::utils::Properties props;
+    InitWorkload(wl, props);
+    YCSBWorking(thread, &wl, false, true);
+  }
+
+  void YCSBIntegrate(ThreadState* thread) {
+    ycsbc::CoreWorkload wl;
+    ycsbc::utils::Properties props;
+    InitWorkload(wl, props);
+    YCSBWorking(thread, &wl, true, true);
+  }
+
+  void BGYCSBRun(ThreadState* thread) {
+    if (thread->tid > 0) {
+      YCSBRunner(thread);
+    }
   }
 
   class KeyGenerator {

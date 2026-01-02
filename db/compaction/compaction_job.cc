@@ -1361,6 +1361,10 @@ struct IOBPFInit {
   }
 };
 
+#define IOBPF_FULLKEY_SIZE 24
+#define IOBPF_USERKEY_SIZE 16
+#define IOBPF_VALUE_SIZE 1024
+
 // Return 0 to there is no output
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
   if (have_read >= have_gotten) {
@@ -1375,12 +1379,12 @@ int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gott
       fprintf(stderr, "IOBPF returned %d\n", res);
     }
     have_gotten = res;
-    have_read = 24 + 1024;
+    have_read = IOBPF_FULLKEY_SIZE + IOBPF_VALUE_SIZE;
     offset = 0;
   }
   else {
     offset = have_read;
-    have_read += 24 + 1024;
+    have_read += IOBPF_FULLKEY_SIZE + IOBPF_VALUE_SIZE;
   }
 
   return 1;
@@ -1770,11 +1774,13 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     int iobpf_offset = 0;
     if (use_iobpf) {
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
-      std::string keystr(iobpf_res_arr + iobpf_offset, 24);
-      std::string valstr(iobpf_res_arr + iobpf_offset + 24, 1024);
+      const char* key_ptr = iobpf_res_arr + iobpf_offset;
+      const char* value_ptr = key_ptr + IOBPF_FULLKEY_SIZE;
       ++total_kvs;
        
       #ifdef IOBPF_COMP_CHECK
+      std::string keystr(key_ptr, IOBPF_FULLKEY_SIZE);
+      std::string valstr(value_ptr, IOBPF_VALUE_SIZE);
       int res1 = memcmp(c_iter->key().data(), keystr.c_str(), c_iter->key().size()-8);
       res1 = -1;
       for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
@@ -1794,24 +1800,25 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       
       if (res1 != -1 || res2 != -1) {
         fprintf(stderr, "#Err %d %d %d#\n", res1, res2, total_kvs);
-        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
+        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
         fprintf(stderr, "\n");
-        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
+        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
       
-      if (!prev_for_dbg.empty() && memcmp(prev_for_dbg.c_str(), keystr.c_str(), 16) >= 0) {
+      if (!prev_for_dbg.empty() && memcmp(prev_for_dbg.c_str(), keystr.c_str(), IOBPF_USERKEY_SIZE) >= 0) {
         fprintf(stderr, "# Out of order TOTAL %d\n", total_kvs);
-        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", prev_for_dbg[i]);
+        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", prev_for_dbg[i]);
         fprintf(stderr, "\n");
-        for (int i=0;i<16;++i) fprintf(stderr, "%02X ", keystr[i]);
+        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
       prev_for_dbg = keystr;
       #endif
 
       #ifndef IOBPF_COMP_CHECK
-      c_iter->SetKeysAndValue(keystr, valstr, 16);
+      c_iter->SetKeysAndValue(key_ptr, IOBPF_FULLKEY_SIZE, value_ptr,
+        IOBPF_VALUE_SIZE, IOBPF_USERKEY_SIZE);
       #endif
       
       // Call AddToOutput with appropriate compaction states.
@@ -1921,7 +1928,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       }
     }
     // fprintf(stderr, "Key ");
-    // for(int j=0;j<24;++j)
+    // for(int j=0;j<IOBPF_FULLKEY_SIZE;++j)
     //   fprintf(stderr, "%02X", c_iter->key().data()[j]);
     // fprintf(stderr, "\n");
     // fprintf(stderr, "Zeroing? %lu\n", *((uint64_t*)c_iter->key().data()+2));

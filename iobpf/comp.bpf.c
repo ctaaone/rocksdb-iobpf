@@ -198,6 +198,7 @@ static int init_heap(int idx, struct bpf_iobpf_ctx *ctx) {
 SEC("iobpf")
 int iobpf_rocksdb_compaction(struct bpf_iobpf_ctx *ctx)
 {
+    // __u64 start_ns = bpf_ktime_get_ns();
     #ifdef PRINT_MSG
     bpf_printk("# Start #\n");
     #endif
@@ -239,5 +240,7 @@ int iobpf_rocksdb_compaction(struct bpf_iobpf_ctx *ctx)
     #ifdef PRINT_MSG
     bpf_printk("# %d #\n", ctx->iobpf_res_off);
     #endif
+    // __u64 end_ns = bpf_ktime_get_ns();
+    // bpf_printk("[%d, %lld]", file_nr, end_ns-start_ns);
     return ctx->iobpf_res_off;   // Must ret iobpf_res offset
 }

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <deque>
 #include <string>
 #include <unordered_set>
@@ -246,16 +247,22 @@ class CompactionIterator {
 
 
   // External compaction data setter
-  void SetKeysAndValue(std::string& key, std::string& value, int userkey_size) {
-    uint64_t seqtype = *((uint64_t*)(key.c_str()+userkey_size));
+  void SetKeysAndValue(const char* key_ptr, size_t key_size,
+                       const char* value_ptr, size_t value_size,
+                       int userkey_size) {
+    assert(key_size >= static_cast<size_t>(userkey_size + sizeof(uint64_t)));
+    uint64_t seqtype;
+    memcpy(&seqtype, key_ptr + userkey_size, sizeof(seqtype));
     // Zeroing optimization
-    uint64_t seq = 0; //(seqtype >> 8);
-    uint32_t type = (seqtype & 0xff);
+    uint64_t seq = 0;  //(seqtype >> 8);
+    uint32_t type = static_cast<uint32_t>(seqtype & 0xff);
 
-    key_ = Slice(key);
-    ikey_ = ParsedInternalKey(key.substr(0, userkey_size), (SequenceNumber)seq, (ValueType)type);
-    current_user_key_ = Slice(key.substr(0, userkey_size));
-    value_ = Slice(value);
+    key_ = Slice(key_ptr, key_size);
+    Slice user_key_slice(key_ptr, userkey_size);
+    ikey_ = ParsedInternalKey(user_key_slice, static_cast<SequenceNumber>(seq),
+                              static_cast<ValueType>(type));
+    current_user_key_ = user_key_slice;
+    value_ = Slice(value_ptr, value_size);
   }
 
   // Getters

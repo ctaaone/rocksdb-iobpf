@@ -1222,9 +1222,6 @@ static int get_preload_bpf_fd() {
 }
 
 static void store_preload_bpf_fd(int fd) {
-  if (fd < 0) {
-    return;
-  }
   {
     std::lock_guard<std::mutex> lock(g_bpf_fd_mutex);
     g_bpf_fd_queue.push(fd);
@@ -1241,9 +1238,6 @@ static int get_preload_l_bpf_fd() {
 }
 
 static void store_preload_l_bpf_fd(int fd) {
-  if (fd < 0) {
-    return;
-  }
   {
     std::lock_guard<std::mutex> lock(g_l_bpf_fd_mutex);
     g_l_bpf_fd_queue.push(fd);
@@ -1253,45 +1247,62 @@ static void store_preload_l_bpf_fd(int fd) {
 static int iobpf_hybrid_bound; // Set only in preload_iobpf_bpf_prog()
 static int iobpf_res_buf_size;
 static uint iobpf_readahead_size;
+static int iobpf_value_size = 1024;
+static int iobpf_key_size = 16;
 static bool iobpf_use_early_cache_drop;
 void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound, int res_buf_size,
-  uint readahead_size, bool use_early_cache_drop,
-  const std::string& iobpf_path, const std::string& iobpf_second_path) {
+  uint readahead_size, int value_size, int key_size, bool use_early_cache_drop,
+  const std::string& iobpf_path, const std::string& iobpf_second_path, bool use_kernel_compaction) {
   iobpf_hybrid_bound = hybrid_bound;
   iobpf_res_buf_size = res_buf_size;
   iobpf_readahead_size = readahead_size;
+  if (value_size > 0) {
+    iobpf_value_size = value_size;
+  }
+  if (key_size > 0) {
+    iobpf_key_size = key_size;
+  }
   iobpf_use_early_cache_drop = use_early_cache_drop;
   if (thread_num <= 0) {
     return;
   }
 
-  auto start = std::chrono::steady_clock::now();
-  fprintf(stderr, "Loading bpf prog...\n");
-
-  std::vector<std::thread> workers;
-  workers.reserve(static_cast<size_t>(thread_num));
-
-  for (int i = 0; i < thread_num; ++i) {
-    workers.emplace_back([&hybrid_bound, &iobpf_path, &iobpf_second_path]() {
-      int res = get_load_bpf_fd(iobpf_path);
-      store_preload_bpf_fd(res);
-      if (hybrid_bound == 0)
-        fprintf(stderr, "eBPF prog FD: %d\n", res);
-      else {
-        int l_res = get_load_bpf_fd(iobpf_second_path);
-        store_preload_l_bpf_fd(l_res);
-        fprintf(stderr, "eBPF prog FD: %d %d\n", res, l_res);
-      }
-    });
-  }
-
-  for (auto& worker : workers) {
-    if (worker.joinable()) {
-      worker.join();
+  if (use_kernel_compaction) {
+    fprintf(stderr, "Using kernel compaction...\n");
+    for (int i = 0; i < thread_num; ++i) {
+        store_preload_bpf_fd(-1234);
+        store_preload_l_bpf_fd(-1234);
     }
   }
-  std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-  fprintf(stderr, "Loading bpf prog completed %.2f sec\n", elapsed.count());
+  else {
+    auto start = std::chrono::steady_clock::now();
+    fprintf(stderr, "Loading bpf prog...\n");
+
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(thread_num));
+
+    for (int i = 0; i < thread_num; ++i) {
+      workers.emplace_back([&hybrid_bound, &iobpf_path, &iobpf_second_path]() {
+        int res = get_load_bpf_fd(iobpf_path);
+        store_preload_bpf_fd(res);
+        if (hybrid_bound == 0)
+          fprintf(stderr, "eBPF prog FD: %d\n", res);
+        else {
+          int l_res = get_load_bpf_fd(iobpf_second_path);
+          store_preload_l_bpf_fd(l_res);
+          fprintf(stderr, "eBPF prog FD: %d %d\n", res, l_res);
+        }
+      });
+    }
+    
+    for (auto& worker : workers) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+    std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    fprintf(stderr, "Loading bpf prog completed %.2f sec\n", elapsed.count());
+  }
 }
 
 #define IORING_SETUP_IOBPF	(1U << 18)
@@ -1361,9 +1372,7 @@ struct IOBPFInit {
   }
 };
 
-#define IOBPF_FULLKEY_SIZE 24
-#define IOBPF_USERKEY_SIZE 16
-#define IOBPF_VALUE_SIZE 1024
+#define IOBPF_KEYPREFIX 8
 
 // Return 0 to there is no output
 int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gotten) {
@@ -1379,12 +1388,12 @@ int iobpfGetNextKVPair (int ring_fd, int& offset, int& have_read, int& have_gott
       fprintf(stderr, "IOBPF returned %d\n", res);
     }
     have_gotten = res;
-    have_read = IOBPF_FULLKEY_SIZE + IOBPF_VALUE_SIZE;
+    have_read = iobpf_key_size + IOBPF_KEYPREFIX + iobpf_value_size;
     offset = 0;
   }
   else {
     offset = have_read;
-    have_read += IOBPF_FULLKEY_SIZE + IOBPF_VALUE_SIZE;
+    have_read += iobpf_key_size + IOBPF_KEYPREFIX + iobpf_value_size;
   }
 
   return 1;
@@ -1775,12 +1784,12 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     if (use_iobpf) {
     while (iobpfGetNextKVPair(iobpf_uring_fd, iobpf_offset, iobpf_have_read, iobpf_have_gotten)) {
       const char* key_ptr = iobpf_res_arr + iobpf_offset;
-      const char* value_ptr = key_ptr + IOBPF_FULLKEY_SIZE;
+      const char* value_ptr = key_ptr + iobpf_key_size + IOBPF_KEYPREFIX;
       ++total_kvs;
-       
+
       #ifdef IOBPF_COMP_CHECK
-      std::string keystr(key_ptr, IOBPF_FULLKEY_SIZE);
-      std::string valstr(value_ptr, IOBPF_VALUE_SIZE);
+      std::string keystr(key_ptr, iobpf_key_size + IOBPF_KEYPREFIX);
+      std::string valstr(value_ptr, static_cast<size_t>(iobpf_value_size));
       int res1 = memcmp(c_iter->key().data(), keystr.c_str(), c_iter->key().size()-8);
       res1 = -1;
       for (unsigned int i=0;i<c_iter->key().size()-8;++i) {
@@ -1800,25 +1809,25 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       
       if (res1 != -1 || res2 != -1) {
         fprintf(stderr, "#Err %d %d %d#\n", res1, res2, total_kvs);
-        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
+        for (int i=0;i<iobpf_key_size;++i) fprintf(stderr, "%02X ", c_iter->key().data()[i]);
         fprintf(stderr, "\n");
-        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", keystr[i]);
+        for (int i=0;i<iobpf_key_size;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
       
-      if (!prev_for_dbg.empty() && memcmp(prev_for_dbg.c_str(), keystr.c_str(), IOBPF_USERKEY_SIZE) >= 0) {
+      if (!prev_for_dbg.empty() && memcmp(prev_for_dbg.c_str(), keystr.c_str(), iobpf_key_size) >= 0) {
         fprintf(stderr, "# Out of order TOTAL %d\n", total_kvs);
-        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", prev_for_dbg[i]);
+        for (int i=0;i<iobpf_key_size;++i) fprintf(stderr, "%02X ", prev_for_dbg[i]);
         fprintf(stderr, "\n");
-        for (int i=0;i<IOBPF_USERKEY_SIZE;++i) fprintf(stderr, "%02X ", keystr[i]);
+        for (int i=0;i<iobpf_key_size;++i) fprintf(stderr, "%02X ", keystr[i]);
         fprintf(stderr, "\n");
       }
       prev_for_dbg = keystr;
       #endif
 
       #ifndef IOBPF_COMP_CHECK
-      c_iter->SetKeysAndValue(key_ptr, IOBPF_FULLKEY_SIZE, value_ptr,
-        IOBPF_VALUE_SIZE, IOBPF_USERKEY_SIZE);
+      c_iter->SetKeysAndValue(key_ptr, iobpf_key_size + IOBPF_KEYPREFIX, value_ptr,
+        static_cast<size_t>(iobpf_value_size), iobpf_key_size);
       #endif
       
       // Call AddToOutput with appropriate compaction states.
@@ -1834,6 +1843,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 
       // In case of db terminated
       if (!status.ok() || !c_iter->Valid()) {
+        fprintf(stderr, "#Loop terminated %d %d\n", status.ok()?1:0, c_iter->Valid()?1:0);
         break;
       }
     }

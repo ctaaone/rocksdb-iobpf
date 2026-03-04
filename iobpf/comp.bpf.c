@@ -4,7 +4,11 @@
 char LICENSE[] SEC("license") = "GPL";
 
 // static struct bpf_iobpf_ctx {
-    #define IOBPF_MAX_FILE_NR 50
+// #define IOBPF_LOOP_UNROLL
+
+#ifndef IOBPF_MAX_FILE_NR
+    #define IOBPF_MAX_FILE_NR 60
+#endif
 //     unsigned int iobpf_file_nr, iobpf_res_off;
 // 	void *iobpf_res;
 // 	void *iobpf_file_det[IOBPF_MAX_FILE_NR];	// Must be allocated and freed
@@ -14,10 +18,11 @@ char LICENSE[] SEC("license") = "GPL";
 //     char prev_ctx[24];
 // };
 
+#define KEY_VARINT 5
 #define MAX_LOOP 100 // Need to tuning
-#define KEY_SIZE 16
+#define KEY_SIZE 128
 #define IKEY_SIZE (KEY_SIZE+8)
-#define FULLKEY_SIZE (IKEY_SIZE+4)  // + var 64int
+#define FULLKEY_SIZE (IKEY_SIZE+KEY_VARINT)  // + var 64int
 #define VALUE_SIZE 1024
 
 #define BLOCK_SIZE 7168 // For now,,,
@@ -42,8 +47,8 @@ static unsigned int target_idx;
 #define SET_BOUND(x, a) ((x) %= (a))
 
 static inline int isSmaller (unsigned int a, unsigned int b, struct bpf_iobpf_ctx * ctx) {
-    unsigned int here_off = ctx->iobpf_block_off[a]+4;
-    unsigned int par_off = ctx->iobpf_block_off[b]+4;
+    unsigned int here_off = ctx->iobpf_block_off[a]+KEY_VARINT;
+    unsigned int par_off = ctx->iobpf_block_off[b]+KEY_VARINT;
 
     if (here_off >= BUF_LIM ||
         par_off >= BUF_LIM) return -1;
@@ -64,7 +69,9 @@ inline static int push_heap(unsigned int idx, struct bpf_iobpf_ctx * ctx) {
     if (here >= MINHEAP_SIZE) return -1;
     min_heap[here] = idx;
     
+    #ifdef IOBPF_LOOP_UNROLL
     #pragma unroll 2
+    #endif
     for (int loop=0;loop<MINHEAP_LOOPBOUND;++loop) {
         unsigned int p = here / 2;
         if (p < 1) break;
@@ -93,7 +100,9 @@ inline static int pop_heap(struct bpf_iobpf_ctx * ctx) {
     if (hi >= IOBPF_MAX_FILE_NR) return -1;
     here = 1;
     
+    #ifdef IOBPF_LOOP_UNROLL
     #pragma unroll 2
+    #endif
     for (int loop=0;loop<MINHEAP_LOOPBOUND;++loop) {
         unsigned int l = here*2, r = here*2+1;
         if (here >= MINHEAP_SIZE
@@ -146,7 +155,7 @@ static int comp_func(int index, struct bpf_iobpf_ctx * ctx) {
     unsigned int here = pop_heap(ctx);
 
     if (here >= IOBPF_MAX_FILE_NR) return 1;
-    unsigned int here_off = ctx->iobpf_block_off[here]+4;
+    unsigned int here_off = ctx->iobpf_block_off[here]+KEY_VARINT;
 
     if (here_off >= BUF_LIM) return 1;
 
@@ -205,7 +214,9 @@ int iobpf_rocksdb_compaction(struct bpf_iobpf_ctx *ctx)
 
     int file_nr = ctx->iobpf_file_nr;
     if (file_nr > IOBPF_MAX_FILE_NR) return -1;
+    #ifdef IOBPF_LOOP_UNROLL
     #pragma unroll 4
+    #endif
     for (int i=0;i<file_nr;++i) {
         unsigned int block_size = ctx->iobpf_block_size[i] - 4;
         if(block_size > BLOCK_SIZE + 1000) {

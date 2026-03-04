@@ -557,7 +557,7 @@ class CompactionServiceCompactionJob : private CompactionJob {
   CompactionServiceResult* compaction_result_;
 };
 void preload_iobpf_bpf_prog(int thread_num, int hybrid_bound, int res_buf_size,
-  uint readahead_size, bool use_early_cache_drop,
-  const std::string& iobpf_path, const std::string& iobpf_second_path);
+  uint readahead_size, int value_size, int key_size, bool use_early_cache_drop,
+  const std::string& iobpf_path, const std::string& iobpf_second_path, bool use_kernel_compaction);
 
 }  // namespace ROCKSDB_NAMESPACE
